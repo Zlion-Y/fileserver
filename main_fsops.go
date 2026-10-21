@@ -1100,13 +1100,25 @@ func handleUploadComplete(w http.ResponseWriter, r *http.Request, root string) {
 // 两个并发请求（同名分片上传同时完成、恢复撞上刚上传的同名文件、并发删除进回收站）
 // 会在 Lstat 与 Rename 之间的窗口里选中同一个名字，后到者把先落地的文件顶掉，
 // 而两边都收到 2xx —— 表现为「操作成功但文件少了一个」。
-// 这里先用 O_CREAT|O_EXCL 独占创建一个占位标记把名字钉住，再让 Rename 覆盖它自己：
-// 独占创建保证同一时刻只有一个请求拿到这个名字，其余自动顺延到下一个候选
+// 这里先独占占住名字，再 Rename 上去：独占那一步保证同一时刻只有一个请求拿到
+// 这个名字，其余自动顺延到下一个候选。
+//
+// 注意占位方式必须跟 src 类型区分，两种错法都踩过：
+//   - 一律用普通文件占位：src 是目录时 rename(2) 返回 ENOTDIR（"not a directory"），
+//     表现为「文件都能进回收站，目录怎么都删不掉」；
+//   - 目录用 Mkdir 占位后保留：os.Rename 会先 Lstat 目标，发现是目录就返回 EEXIST，
+//     同样删不掉。
+//
+// 所以目录分支是「Mkdir 抢名 → 立刻 Remove 让位 → Rename」，详见 reserveName。
 func renameExclusive(dir string, cand func(i int) string, src string) (string, error) {
+	// src 是否目录决定占位物形态；Lstat 失败时交给 Rename 去报真实错误
+	isDir := false
+	if st, err := os.Lstat(src); err == nil {
+		isDir = st.IsDir()
+	}
 	for i := 0; i < 10000; i++ {
 		final := filepath.Join(dir, cand(i))
-		f, err := os.OpenFile(final, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
+		if err := reserveName(final, isDir); err != nil {
 			// Windows 上「目标已存在且是目录」给出的是 ACCESS_DENIED 而不是 EEXIST，
 			// 因此以「路径是否存在」为准判定占用，其余错误如实上报
 			if _, e2 := os.Lstat(final); e2 == nil {
@@ -1114,14 +1126,37 @@ func renameExclusive(dir string, cand func(i int) string, src string) (string, e
 			}
 			return "", err
 		}
-		_ = f.Close()
 		if err := os.Rename(src, final); err != nil {
-			_ = os.Remove(final) // 只删得掉自己刚创建的占位文件
+			// 目录分支此时 final 已让位，Remove 只是清掉可能残留的空文件占位
+			_ = os.Remove(final)
 			return "", err
 		}
 		return final, nil
 	}
 	return "", errors.New("同名的候选项过多")
+}
+
+// reserveName 独占占住 target 这个名字，随后必须由调用方立即 rename 上去。
+// 文件用 O_CREAT|O_EXCL 空文件占位，dir 用 Mkdir 占位 —— 两种都能在「名字已被占用」
+// 时失败，是并发下「谁先到谁拿这个名字」的判定依据。
+func reserveName(target string, isDir bool) error {
+	if !isDir {
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}
+	if err := os.Mkdir(target, 0o700); err != nil {
+		return err
+	}
+	// 目录占位只用于抢名，立刻删掉让位：os.Rename 在所有平台上都拒绝覆盖
+	// 已存在的目录 —— 标准库 os/file_unix.go 的 rename() 先 Lstat 目标，
+	// 只要是目录就直接返回 EEXIST（连空目录也不例外），Windows 同样是
+	// ACCESS_DENIED。留着占位反而必然失败。
+	// 让位后到 rename 之间理论上能被另一个请求 mkdir 抢走，但候选名含 4 位随机码，
+	// 真撞上只会让 rename 失败并返回错误，不会静默覆盖丢数据。
+	return os.Remove(target)
 }
 
 // handleUploadStatus GET /api/upload/status?id= → {received,size}（页面刷新后续传）

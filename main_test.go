@@ -132,6 +132,74 @@ func TestEnsureCreatableInsideSymlinkEscape(t *testing.T) {
 
 // ---------------- 回收站 ----------------
 
+// TestMoveToTrashDir 目录必须能进回收站并能恢复。
+//
+// 回归：renameExclusive 早期一律用 O_CREAT|O_EXCL 的普通文件占位，再 rename
+// 覆盖占位物。rename(2) 只在「同类」时允许覆盖已存在目标，目录覆盖文件会返回
+// ENOTDIR("not a directory") —— 于是文件删除全部正常、目录删除 100% 失败，
+// 日志只留下一行 rename ...: not a directory。
+func TestMoveToTrashDir(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "林间小屋")
+	if err := os.MkdirAll(filepath.Join(src, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "assets", "a.js"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entry, err := moveToTrash(root, src)
+	if err != nil {
+		t.Fatalf("目录移入回收站失败: %v", err)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Fatalf("原目录仍然存在，err=%v", err)
+	}
+	trashed := filepath.Join(root, trashDirName, entry)
+	st, err := os.Lstat(trashed)
+	if err != nil {
+		t.Fatalf("回收站内找不到条目: %v", err)
+	}
+	if !st.IsDir() {
+		t.Fatal("回收站内条目不是目录")
+	}
+	if b, err := os.ReadFile(filepath.Join(trashed, "assets", "a.js")); err != nil || string(b) != "hello" {
+		t.Fatalf("回收站内子文件内容丢失: %v / %q", err, b)
+	}
+
+	// 恢复：目录也要能 rename 回去，原路径要正确
+	rel, err := trashRestore(root, entry)
+	if err != nil {
+		t.Fatalf("目录从回收站恢复失败: %v", err)
+	}
+	if filepath.ToSlash(rel) != "林间小屋" {
+		t.Fatalf("恢复路径 = %q，期望 林间小屋", rel)
+	}
+	if _, err := os.Stat(filepath.Join(root, "林间小屋", "assets", "a.js")); err != nil {
+		t.Fatalf("恢复后子文件缺失: %v", err)
+	}
+}
+
+// TestMoveToTrashFile 回归文件路径：占位物仍是空文件，不能被目录占位改动带坏
+func TestMoveToTrashFile(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "note.txt")
+	if err := os.WriteFile(src, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := moveToTrash(root, src)
+	if err != nil {
+		t.Fatalf("文件移入回收站失败: %v", err)
+	}
+	trashed := filepath.Join(root, trashDirName, entry)
+	if st, err := os.Lstat(trashed); err != nil || st.IsDir() {
+		t.Fatalf("回收站内条目应是非目录: %v", err)
+	}
+	if b, err := os.ReadFile(trashed); err != nil || string(b) != "data" {
+		t.Fatalf("回收站内文件内容丢失: %v / %q", err, b)
+	}
+}
+
 func TestInTrashRel(t *testing.T) {
 	cases := []struct {
 		rel  string
