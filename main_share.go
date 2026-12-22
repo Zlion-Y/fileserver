@@ -125,12 +125,11 @@ func clearSharePassword(s *Share) {
 	s.PasswordHash = ""
 }
 
-/* ---------------- 口令哈希：PBKDF2-HMAC-SHA256 ---------------- */
-//
-// SHA-256 单次哈希太快，shares.json / config.json 一旦泄露（备份、Docker volume、
-// 误暴露的目录）可被高速字典爆破。改用 PBKDF2 加随机盐与高迭代次数。
-// 标准库没有 crypto/pbkdf2（Go 1.23 才加入），这里用 crypto/hmac 自行实现，
-// 保持「零第三方依赖」的前提。
+/* ---------------- 下载授权 ticket（区分「真续传」与「伪造 Range」） ----------------
+ *
+ * 计了次的那一次下载会签发一张 ticket（Cookie），之后带着它的 Range 续传不再计次；
+ * 没有票的请求伪造 Range 头也拿不到「免计次」待遇
+ */
 
 type dlTicketRec struct {
 	Token string
@@ -414,13 +413,17 @@ func contentDisposition(kind, name string) string {
 	} else {
 		b.WriteString("attachment; filename*=UTF-8''")
 	}
-	for _, r := range []byte(name) {
-		// RFC 5987 attr-char + UTF-8 明文字节直接放行，其余逐字节百分号编码
+	const hexDigits = "0123456789ABCDEF"
+	for i := 0; i < len(name); i++ {
+		r := name[i]
+		// RFC 5987 attr-char 可原样写入，其余逐字节百分号编码。
 		if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' ||
-			strings.IndexByte("-_.!~*'()", r) >= 0 {
+			strings.IndexByte("!#$&+-.^_`|~", r) >= 0 {
 			b.WriteByte(r)
 		} else {
-			fmt.Fprintf(&b, "%%%02X", r)
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[r>>4])
+			b.WriteByte(hexDigits[r&15])
 		}
 	}
 	return b.String()
@@ -485,7 +488,10 @@ func mediaKindOf(name string) string {
 	return ""
 }
 
-// ---------------- 路由 ----------------
+// ---------------- 后台定时任务 ----------------
+
+// startTidy 定时清理：每小时清理一次过期超过 TIDY_HOURS（默认 72h）的分享记录；
+// 同时清理回收站过期条目、分享密码防爆破记录、预览额度与超时的分片上传会话
 func startTidy() {
 	go func() {
 		for range time.Tick(time.Hour) {
@@ -757,7 +763,7 @@ func handleShareCreate(w http.ResponseWriter, r *http.Request, root string) {
 	})
 }
 
-// handleShareUpdate 快速编辑分享：不删除重建，直接修改过期时间 / 密码 / 访问方式。
+// handleShareUpdate 快速编辑分享：不删除重建，直接修改过期时间 / 下载次数 / 密码 / 访问方式等。
 // 全部字段用指针语义（nil = 不修改）：旧的值类型字段在「只改个别项」的
 // 快速编辑里会把有效期/密码/访问方式静默清空，永久链接秒变 1 小时或反之
 func handleShareUpdate(w http.ResponseWriter, r *http.Request) {
@@ -769,6 +775,9 @@ func handleShareUpdate(w http.ResponseWriter, r *http.Request) {
 		Alias     *string `json:"alias"`     // 可选：null = 不修改；"" = 清除别名
 		Hotlink   *bool   `json:"hotlink"`   // 可选：null = 不修改
 		Site      *bool   `json:"site"`      // 可选：文件夹「静态网页发布」开关；null = 不修改
+		// 下载次数上限：null = 不修改，0 = 不限次。此前快速编辑完全没有这个字段——
+		// 链接一旦生成，次数就只能撤销重建（链接会变），分享出去的地址就此作废
+		MaxDownloads *int `json:"maxDownloads"`
 	}
 	if err := decodeStrict(w, r, &body); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "请求参数错误: " + err.Error()})
@@ -776,6 +785,12 @@ func handleShareUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.ExpiresAt != nil && *body.ExpiresAt < 0 {
 		writeJSON(w, 400, map[string]any{"error": "过期时间不合法"})
+		return
+	}
+	// 负数与创建接口同样显式拒绝：alive 判定用的是 MaxDownloads > 0，
+	// 负数会被静默当成「不限次」
+	if body.MaxDownloads != nil && *body.MaxDownloads < 0 {
+		writeJSON(w, 400, map[string]any{"error": "下载次数不能为负数"})
 		return
 	}
 	if body.Mode != nil && *body.Mode != "" && *body.Mode != "direct" && *body.Mode != "page" {
@@ -822,6 +837,11 @@ func handleShareUpdate(w http.ResponseWriter, r *http.Request) {
 	if body.Site != nil {
 		rec.Site = *body.Site
 	}
+	// 上限是「累计总量」口径，与创建时一致：调得比已下载次数还低，链接立即视为用完。
+	// 不在这里拦截——这是所有者主动收紧配额的合法操作（前端会先行确认）
+	if body.MaxDownloads != nil {
+		rec.MaxDownloads = *body.MaxDownloads
+	}
 	if body.Password != nil {
 		pw := strings.TrimSpace(*body.Password)
 		if pw != "" {
@@ -843,7 +863,8 @@ func handleShareUpdate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "share": out})
 }
 
-// handleSessionsList 当前活跃登录会话（含登录 IP 与时间），供「安全与会话」页展示
+// appendShareLog 记录分享访问日志，每条最多保留 50 条。
+// 调用方必须已持有 shareMu：Log 与 Downloads 等字段同在锁内读写
 func appendShareLog(s *Share, ip, ua string, ok bool, note string) {
 	if s.Log == nil {
 		s.Log = []ShareLog{}
@@ -877,6 +898,8 @@ type ipGeoEntry struct {
 	at  time.Time
 }
 
+// throttleGeo 全局节流：为本次上游调用排定不早于 geoNextStart 的发起时刻并等待。
+// 并发查询再高也不会撞上上游 QPS 上限（见 geoIntervalKeyed / geoIntervalVisitor）
 func throttleGeo(interval time.Duration) {
 	geoRateMu.Lock()
 	now := time.Now()
@@ -1110,6 +1133,20 @@ func htmlEsc(s string) string {
 	return r.Replace(s)
 }
 
+// visitorPageTheme 访客页（分享确认页 / 密码页 / 目录列表 / DAV 目录页）的配色变量。
+// 访客没有主题开关，跟随访问者系统的深浅色偏好；取值与管理界面 style.css 的
+// :root 及深色主题是同一组。此前全部写死浅色：手机开着深色模式点开分享链接，
+// 迎面是一整屏白底
+const visitorPageTheme = `<style>:root{` +
+	`--p:#2563EB;--bg:#F4F6FA;--card:#fff;--fg:#1C1C2E;--fg2:#000;--sub:#5A6478;--hint:rgba(60,60,67,.45);` +
+	`--line:rgba(60,60,67,.08);--line2:rgba(60,60,67,.13);--err:#FF3B30;--ic:rgba(0,122,255,.1);` +
+	`--focus:rgba(0,122,255,.12);--tag:rgba(120,120,128,.12);--hover:rgba(60,60,67,.18)}` +
+	`@media (prefers-color-scheme:dark){:root{color-scheme:dark;` +
+	`--p:#3B82F6;--bg:#0F1420;--card:#161D2E;--fg:#E2E8F0;--fg2:#E2E8F0;--sub:#9AA8BD;--hint:#64748B;` +
+	`--line:#27324C;--line2:#27324C;--err:#F87171;--ic:#1E293B;` +
+	`--focus:rgba(59,130,246,.28);--tag:#232C42;--hover:#3B4A6B}}` +
+	`</style>`
+
 // fmtSizeGo 字节数人性化（确认页展示用）
 func fmtSizeGo(b int64) string {
 	const unit = 1024
@@ -1249,7 +1286,7 @@ func handleShareGet(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>禁止引用</title></head><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;color:#5A6478"><p>此链接已开启防盗链，请从原页面打开或直接访问。</p></body></html>`))
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>禁止引用</title>` + visitorPageTheme + `</head><body style="font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:var(--bg);color:var(--sub)"><p>此链接已开启防盗链，请从原页面打开或直接访问。</p></body></html>`))
 			return
 		}
 	}
@@ -1530,25 +1567,33 @@ func renderShareDirPage(w http.ResponseWriter, r *http.Request, rec *Share, slug
 			parent += url.PathEscape(s) + "/"
 		}
 	}
+	// 带口令访问时，页面里的每个站内链接都要带上 ?pw=：sharePwGate 只认请求参数，
+	// 不带的话点任何文件 / 子目录 / 上一级都会被弹回密码页。此前只有「打包下载」
+	// 这一个链接透传了查询串，受保护的文件夹分享等于每取一个文件都要重输一次密码
+	qs, pvQs := "", "?inline=1"
+	if pw := r.URL.Query().Get("pw"); pw != "" {
+		qs = "?pw=" + url.QueryEscape(pw)
+		pvQs += "&pw=" + url.QueryEscape(pw)
+	}
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">` +
 		`<meta name="viewport" content="width=device-width, initial-scale=1">` +
-		`<meta name="robots" content="noindex,nofollow"><title>` + htmlEsc(title) + ` · 分享目录</title><style>` +
-		`body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;margin:0;background:#F4F6FA;color:#1C1C2E}` +
+		`<meta name="robots" content="noindex,nofollow"><title>` + htmlEsc(title) + ` · 分享目录</title>` + visitorPageTheme + `<style>` +
+		`body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;margin:0;background:var(--bg);color:var(--fg)}` +
 		`.wrap{max-width:880px;margin:0 auto;padding:24px 16px 64px}` +
 		`.hd{display:flex;flex-wrap:wrap;align-items:baseline;gap:12px;margin-bottom:8px}` +
 		`h1{font-size:19px;margin:0;word-break:break-all}` +
-		`.meta{font-size:13px;color:#5A6478}` +
-		`.btn{display:inline-block;padding:8px 14px;border-radius:10px;background:#2563EB;color:#fff;text-decoration:none;font-size:14px}` +
-		`table{width:100%;border-collapse:collapse;background:#fff;border-radius:12px;overflow:hidden;font-size:14px}` +
-		`th,td{text-align:left;padding:10px 12px;border-bottom:1px solid rgba(60,60,67,.08)}` +
-		`th{font-weight:600;color:#5A6478;font-size:12px}` +
+		`.meta{font-size:13px;color:var(--sub)}` +
+		`.btn{display:inline-block;padding:8px 14px;border-radius:10px;background:var(--p);color:#fff;text-decoration:none;font-size:14px}` +
+		`table{width:100%;border-collapse:collapse;background:var(--card);border-radius:12px;overflow:hidden;font-size:14px}` +
+		`th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line)}` +
+		`th{font-weight:600;color:var(--sub);font-size:12px}` +
 		`tr:last-child td{border-bottom:none}` +
-		`a{color:#2563EB;text-decoration:none;word-break:break-all}` +
-		`a.pv{font-size:12px;color:#5A6478;border:1px solid rgba(60,60,67,.18);border-radius:6px;padding:2px 6px;margin-left:6px;white-space:nowrap}` +
-		`a.pv:hover{color:#2563EB;border-color:#2563EB}` +
-		`.sz{white-space:nowrap;text-align:right;color:#5A6478}` +
-		`.mt{white-space:nowrap;color:#5A6478}` +
+		`a{color:var(--p);text-decoration:none;word-break:break-all}` +
+		`a.pv{font-size:12px;color:var(--sub);border:1px solid var(--hover);border-radius:6px;padding:2px 6px;margin-left:6px;white-space:nowrap}` +
+		`a.pv:hover{color:var(--p);border-color:var(--p)}` +
+		`.sz{white-space:nowrap;text-align:right;color:var(--sub)}` +
+		`.mt{white-space:nowrap;color:var(--sub)}` +
 		`@media (max-width:600px){.mt{display:none}}` +
 		`</style></head><body><div class="wrap">` +
 		`<div class="hd"><h1>📁 ` + htmlEsc(title) + `</h1><span class="meta">共 ` + strconv.Itoa(len(rows)) + ` 项` +
@@ -1561,7 +1606,7 @@ func renderShareDirPage(w http.ResponseWriter, r *http.Request, rec *Share, slug
 		})() +
 		`</span></div>`)
 	if parent != "" {
-		b.WriteString(`<p><a href="` + htmlEsc(parent) + `">← 上一级</a></p>`)
+		b.WriteString(`<p><a href="` + htmlEsc(parent+qs) + `">← 上一级</a></p>`)
 	}
 	b.WriteString(`<p><a class="btn" href="` + htmlEsc(zipURL) + `">打包下载此目录（zip）</a></p>`)
 	b.WriteString(`<table><thead><tr><th>名称</th><th class="sz">大小</th><th class="mt">修改时间</th></tr></thead><tbody>`)
@@ -1580,10 +1625,10 @@ func renderShareDirPage(w http.ResponseWriter, r *http.Request, rec *Share, slug
 		if !row.isDir {
 			sz = fmtSizeGo(row.size)
 		}
-		b.WriteString(`<tr><td><a href="` + htmlEsc(base+href) + `">` + htmlEsc(display) + `</a>`)
+		b.WriteString(`<tr><td><a href="` + htmlEsc(base+href+qs) + `">` + htmlEsc(display) + `</a>`)
 		if row.canPrev {
 			// 预览不消耗下载次数；下载链接（上面的文件名）仍然计一次
-			b.WriteString(` <a class="pv" href="` + htmlEsc(base+href+"?inline=1") + `">预览</a>`)
+			b.WriteString(` <a class="pv" href="` + htmlEsc(base+href+pvQs) + `">预览</a>`)
 		}
 		b.WriteString(`</td><td class="sz">` + htmlEsc(sz) + `</td><td class="mt">` + htmlEsc(mt) + `</td></tr>`)
 	}
@@ -1714,7 +1759,7 @@ func serveShareDir(w http.ResponseWriter, r *http.Request, rec *Share, token, sl
 		if cur != rec.AbsPath {
 			name = filepath.Base(cur)
 		}
-		serveShareZipPath(w, root, cur, name)
+		serveShareZipPath(w, r, root, cur, name)
 		return
 	}
 	// 站点模式：目录里有 index.html 就直接渲染它（"丢个页面上去，复制链接就能访问"）
@@ -1771,25 +1816,42 @@ func serveShareDir(w http.ResponseWriter, r *http.Request, rec *Share, token, sl
 // serveShareZipPath 把一个目录流式打包成 zip 下发（边压缩边传，不落盘中转）。
 // root 传入根目录：打包时排除根级回收站（已删除文件不得借分享外泄）；
 // dir 可以是目录分享的任意层级，name 用于包名与 attachment 文件名
-func serveShareZipPath(w http.ResponseWriter, root, dir, name string) {
+func serveShareZipPath(w http.ResponseWriter, r *http.Request, root, dir, name string) {
+	var realRoot string
+	if root != "" {
+		var err error
+		realRoot, err = filepath.EvalSymlinks(root)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": fsErr("读取文件根目录", err)})
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", contentDisposition("attachment", name)+".zip")
+	w.Header().Set("Content-Disposition", contentDisposition("attachment", name+".zip"))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(200)
+	if r.Method == http.MethodHead {
+		return
+	}
 	zw := zip.NewWriter(w)
 	defer zw.Close()
-	if err := zipAdd(zw, root, dir, name); err != nil {
+	skipped, err := zipAdd(r.Context(), zw, root, realRoot, dir, name)
+	switch {
+	case errors.Is(err, errZipWrite):
+		return // 访客已断开，再写说明条目没有意义
+	case err != nil:
 		// 头已经发出，改不了状态码：把失败写进包里，否则 defer 的 Close()
-		// 会补出完整的中央目录，对方收到的只是一个「看起来正常」的残缺 zip
+		// 会补出完整的中央目录，对方收到的只是一个「看起来正常」的残缺 zip。
+		// 原始错误串带服务器绝对路径，只能进服务端日志 —— 这是匿名可达的接口
 		log.Printf("[分享打包] %s 中断: %v", dir, err)
 		if f, e := zw.Create("_打包失败.txt"); e == nil {
-			fmt.Fprintf(f, "打包在完成前中断，压缩包内容不完整。\n原因：%v\n", err)
+			fmt.Fprint(f, "打包在完成前中断，压缩包内容不完整。\n原因：服务器读取文件失败，请联系分享者查看服务端日志。\n")
 		}
+	default:
+		writeZipFailureNote(zw, "以下条目未能打包（被删除、改名、占用或读取失败）：", skipped)
 	}
 }
 
-// renderSharePage 确认页 / 密码输入页（自包含 HTML，不依赖管理端静态资源）
-// askPw=true 渲染密码表单；否则渲染文件信息 + 下载按钮（携带已验证的 pw）
 // ---------------- 分享密码防爆破 ----------------
 // 同一 IP 对同一 token：10 分钟内密码错误满 5 次封禁 15 分钟
 type sharePwFail struct {
@@ -2006,31 +2068,35 @@ func flushSharesOnExit() {
 	}
 }
 
-// renderSharePage 的 status 参数：正常页传 200，密码错误次数过多被封禁时传 429，
+// renderSharePage 确认页 / 密码输入页（自包含 HTML，不依赖管理端静态资源）。
+// askPw=true 渲染密码表单；否则渲染文件信息 + 下载按钮（携带已验证的 pw）。
+//
+// status 参数：正常页传 200，密码错误次数过多被封禁时传 429，
 // 让客户端能从状态码感知限流（此前先写 body 再 WriteHeader 导致恒为 200）
 func renderSharePage(w http.ResponseWriter, s *Share, askPw, pwWrong bool, givenPw, notice string, status int, isDir bool) {
 	var b strings.Builder
 	b.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">`)
 	b.WriteString(`<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>文件下载</title>`)
-	b.WriteString(`<style>body{margin:0;background:#F4F6FA;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;color:#000;box-sizing:border-box;padding:calc(16px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left))}
-.card{background:#fff;border-radius:18px;padding:34px 30px;width:min(420px,92vw);text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.06)}
-.ic{width:56px;height:56px;margin:0 auto 14px;border-radius:14px;background:rgba(0,122,255,.1);color:#2563EB;display:flex;align-items:center;justify-content:center}
+	b.WriteString(visitorPageTheme)
+	b.WriteString(`<style>body{margin:0;background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100dvh;color:var(--fg2);box-sizing:border-box;padding:calc(16px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left))}
+.card{background:var(--card);border-radius:18px;padding:34px 30px;width:min(420px,92vw);text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.06)}
+.ic{width:56px;height:56px;margin:0 auto 14px;border-radius:14px;background:var(--ic);color:var(--p);display:flex;align-items:center;justify-content:center}
 .ic svg{width:28px;height:28px}
 h1{font-size:19px;margin:0 0 4px;word-break:break-all}
-.meta{font-size:13px;color:rgba(60,60,67,.6);margin:2px 0}
-.tag{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11.5px;background:rgba(120,120,128,.12);margin:6px 3px 0;color:#3C3C43}
-.btn{display:block;width:100%;height:46px;border:0;border-radius:12px;background:#2563EB;color:#fff;font-size:15px;font-weight:500;cursor:pointer;margin-top:18px;text-decoration:none;line-height:46px}
+.meta{font-size:13px;color:var(--sub);margin:2px 0}
+.tag{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11.5px;background:var(--tag);margin:6px 3px 0;color:var(--fg)}
+.btn{display:block;width:100%;height:46px;border:0;border-radius:12px;background:var(--p);color:#fff;font-size:15px;font-weight:500;cursor:pointer;margin-top:18px;text-decoration:none;line-height:46px}
 .btn:active{opacity:.85}
-input{width:100%;height:44px;border:1px solid rgba(60,60,67,.13);border-radius:10px;padding:0 12px;font-size:16px;box-sizing:border-box;margin-top:16px;outline:none}
-input:focus{border-color:#2563EB;box-shadow:0 0 0 3px rgba(0,122,255,.12)}
-.err{color:#FF3B30;font-size:13px;margin-top:8px}
+input{width:100%;height:44px;border:1px solid var(--line2);background:var(--card);color:var(--fg2);border-radius:10px;padding:0 12px;font-size:16px;box-sizing:border-box;margin-top:16px;outline:none}
+input:focus{border-color:var(--p);box-shadow:0 0 0 3px var(--focus)}
+.err{color:var(--err);font-size:13px;margin-top:8px}
 .pv{margin:18px 0 0}
 .pv img{max-width:100%;max-height:38vh;border-radius:10px}
 .pv video{width:100%;max-height:38vh;border-radius:10px;background:#000}
 .pv audio{width:100%;margin-top:10px}
-.pv-hint{font-size:11.5px;color:rgba(60,60,67,.45);margin-top:6px}</style></head><body><div class="card">`)
+.pv-hint{font-size:11.5px;color:var(--hint);margin-top:6px}</style></head><body><div class="card">`)
 	b.WriteString(`<div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div>`)
-	b.WriteString(`<h1>` + htmlEsc(s.Name) + (map[bool]string{true: ` <span style="font-size:13px;color:rgba(60,60,67,.55)">（文件夹，将打包为 ZIP）</span>`, false: ""}[isDir]) + `</h1>`)
+	b.WriteString(`<h1>` + htmlEsc(s.Name) + (map[bool]string{true: ` <span style="font-size:13px;color:var(--hint)">（文件夹，将打包为 ZIP）</span>`, false: ""}[isDir]) + `</h1>`)
 	if isDir {
 		b.WriteString(`<div class="meta">文件夹</div>`)
 	} else {
@@ -2052,7 +2118,7 @@ input:focus{border-color:#2563EB;box-shadow:0 0 0 3px rgba(0,122,255,.12)}
 	}
 	if askPw {
 		b.WriteString(`<form method="get" action="">`)
-		b.WriteString(`<input type="text" name="pw" placeholder="请输入访问密码" autofocus>`)
+		b.WriteString(`<input type="password" name="pw" placeholder="请输入访问密码" autocomplete="off" autofocus>`)
 		if pwWrong {
 			b.WriteString(`<div class="err">密码错误，请重试</div>`)
 		}
@@ -2107,5 +2173,3 @@ func fmtLeftGo(d time.Duration) string {
 	}
 	return fmt.Sprintf("%d 天后过期", int(d.Hours()/24)+1)
 }
-
-// ---------------- 启动 ----------------

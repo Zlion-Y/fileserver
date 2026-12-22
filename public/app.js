@@ -16,8 +16,8 @@ function on(selOrEl, ev, fn) {
   return el;
 }
 
-let state = { rootDir: '', curPath: '', quick: {}, platform: '', entries: [], searching: false };
-let sharesMap = {}; // relPath -> share（用于表格「分享状态」列）
+let state = { rootDir: '', curPath: '', quick: {}, platform: '', searching: false };
+let sharesMap = Object.create(null); // relPath -> share（用于表格「分享状态」列）
 
 /* ---------------- 工具 ---------------- */
 function fmtSize(b) {
@@ -61,12 +61,14 @@ async function api(url, opt) {
   return data;
 }
 let toastTimer;
-function toast(msg) {
+function toast(msg, tone = 'info') {
   const t = $('#toast');
   if (!t) return;
+  t.dataset.tone = tone;
   t.textContent = msg; t.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('hidden'), 2200);
+  // 停留时长随文案长度延长：失败清单、批量操作结果这类长句，2.2 秒读不完就消失了
+  toastTimer = setTimeout(() => t.classList.add('hidden'), Math.min(7000, 3000 + Math.max(0, String(msg).length - 16) * 60));
 }
 async function copyText(text) {
   try {
@@ -90,6 +92,9 @@ function applyThemeUI() {
   if (moon) moon.classList.toggle('hidden', dark);
   if (sun) sun.classList.toggle('hidden', !dark);
   if (label) label.textContent = dark ? '浅色模式' : '深色模式';
+  $('#btn-theme').title = dark ? '切换到浅色模式' : '切换到深色模式';
+  const meta = $('meta[name="theme-color"]');
+  if (meta) meta.content = cssVar('--surface');
 }
 on('#btn-theme', 'click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -111,7 +116,15 @@ const fileExt = (name) => {
 
 /* ---------------- 启动 ---------------- */
 (async function init() {
-  const s = await api(BASE + '/api/state');
+  let s;
+  try {
+    s = await api(BASE + '/api/state');
+  } catch (e) {
+    // 拉不到状态（网络断开、IP 被封禁的 429、服务端 500）时此前是一个未捕获的
+    // rejection：body.preload 一直挂着，整页空白且没有任何提示，
+    // 用户分不清是没登录、还是服务挂了
+    return showBootError(e);
+  }
   if (!s) return;
   state.quick = s.quick || {};
   state.platform = s.platform;
@@ -120,15 +133,32 @@ const fileExt = (name) => {
   else { state.rootDir = s.rootDir; showMain(); }
 })();
 
+// showBootError 首屏数据拉不到：给出可见的错误原因与重试入口，而不是停在空白页
+function showBootError(e) {
+  const m = $('#main'), st = $('#setup'), b = $('#boot-error');
+  if (m) m.classList.add('hidden');
+  if (st) st.classList.add('hidden');
+  if (b) {
+    const msg = $('#boot-error-msg');
+    if (msg) msg.textContent = (e && e.message) || '未知错误';
+    b.classList.remove('hidden');
+  }
+  document.body.classList.remove('preload');
+}
+on('#boot-retry', 'click', () => location.reload());
+
 function renderDisk(disk) {
-  const used = disk.total - disk.free;
+  const used = disk.used ?? (disk.total - disk.free);
   const pct = disk.total > 0 ? Math.round(used / disk.total * 100) : 0;
   const p = $('#disk-pill-pct'), b = $('#disk-pill-bar'), pill = $('#disk-pill');
   const f = $('#disk-pill-free');
   if (p) p.textContent = pct + '%';
   if (b) { b.style.width = pct + '%'; b.classList.toggle('warn', pct >= 85); }
   if (f) f.textContent = disk.total > 0 ? `剩余 ${fmtSize(disk.free)}` : '';
-  if (pill) pill.title = `磁盘空间：已使用 ${fmtSize(used)} / ${fmtSize(disk.total)}，剩余 ${fmtSize(disk.free)}（${pct}%）`;
+  if (pill) {
+    pill.title = `磁盘空间：已使用 ${fmtSize(used)} / ${fmtSize(disk.total)}，剩余 ${fmtSize(disk.free)}`;
+    pill.classList.toggle('hidden', !(disk.total > 0));
+  }
 }
 
 function showSetup() {
@@ -143,7 +173,6 @@ async function showMain() {
   // 恢复期间先全部隐藏（含顶栏/面包屑），避免闪过默认「所有文件」视图
   $$('.view').forEach(v => v.classList.add('hidden'));
   const tb = $('#topbar'); if (tb) tb.classList.add('hidden');
-  const cb = $('#crumbbar'); if (cb) cb.classList.add('hidden');
   await refreshShares();
   // 恢复上次离开时的目录与视图（刷新浏览器不回到默认页）
   let savedView = 'files', savedPath = '';
@@ -194,32 +223,71 @@ on('#setup-dir-ok', 'click', () => {
 
 /* ---------------- 视图切换（文件 / 分享管理 / 检查更新） ---------------- */
 let curView = 'files';
+const mobileNav = window.matchMedia('(max-width: 860px)');
+function setMobileNav(open) {
+  const toggle = $('#nav-toggle');
+  const wasOpen = toggle.getAttribute('aria-expanded') === 'true';
+  open = open && mobileNav.matches;
+  toggle.setAttribute('aria-expanded', String(open));
+  $('#sidebar').classList.toggle('nav-open', open);
+  $('#nav-backdrop').classList.toggle('hidden', !open);
+  $('.content').inert = open;
+  $('.mobile-header').inert = open;
+  if (open) $('#nav-close').focus();
+  else if (wasOpen && mobileNav.matches) toggle.focus();
+}
+on('#nav-toggle', 'click', () => setMobileNav(true));
+on('#nav-close', 'click', () => setMobileNav(false));
+on('#nav-backdrop', 'click', () => setMobileNav(false));
+mobileNav.addEventListener('change', () => setMobileNav(false));
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('#nav-toggle').getAttribute('aria-expanded') === 'true') setMobileNav(false);
+});
+// 离开文件视图时的滚动位置与所在目录：切回来时列表会重新加载，加载的瞬间表格是空的、
+// 页面高度塌缩，浏览器会把滚动条钳回顶部——在长列表里点开一条分享详情再返回，
+// 就找不到刚才看到的位置了
+let filesScrollY = 0, filesScrollPath = '';
 function switchView(name) {
+  if (curView === 'files' && name !== 'files') {
+    filesScrollY = window.scrollY;
+    filesScrollPath = state.curPath;
+    fileViewRequest?.abort();
+    clearSearch();
+  }
   curView = name;
   try { localStorage.setItem('fh-view', name); } catch (e) {}
   $$('.view').forEach(v => v.classList.add('hidden'));
   const target = $('#view-' + name);
   if (target) target.classList.remove('hidden');
-  $$('.nav-item[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === name));
-  // 手机上导航横向滚动，切到的标签可能藏在屏幕外：把它滚回视野中央
-  // （block:'nearest' 避免带动整页纵向滚动）
-  const act = $('.nav-item[data-view].active');
-  if (act && act.scrollIntoView) {
-    try { act.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' }); } catch (e) {}
-  }
-  // 顶栏搜索与面包屑只属于文件视图
+  $$('.nav-item[data-view]').forEach(b => {
+    const active = b.dataset.view === name;
+    b.classList.toggle('active', active);
+    if (active) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  setMobileNav(false);
+  // 文件搜索只出现在文件视图。
   const inFiles = name === 'files';
   const tb = $('#topbar');
   if (tb) tb.classList.toggle('hidden', !inFiles);
-  const cb = $('#crumbbar');
-  if (cb) cb.classList.toggle('hidden', !inFiles);
+  window.scrollTo(0, 0);
   if (name === 'shares') { loadShares(); loadStats(); }
-  if (name === 'update') loadVersionInfo();
+  // 进入视图用服务端的缓存结果；「检查更新」按钮才强制回源——每次切到这个页面都去
+  // 打一次 GitHub，服务器连不上时要空等到超时才出内容
+  if (name === 'update') loadVersionInfo(false);
   if (name === 'security') { loadSessionsList(); loadGeoKeyStatus(); }
   if (name === 'chdir') enterChdirView();
   if (name === 'tidy') enterTidyView();
   if (name === 'trash') loadTrash();
-  if (name === 'files') { clearSearch(); loadList(state.curPath); }
+  if (name === 'files') loadList(state.curPath).then(restoreFilesScroll);
+}
+// 回到文件视图且目录没变：恢复离开时的滚动位置（换了目录就不该再定位到旧位置）
+function restoreFilesScroll() {
+  if (curView !== 'files' || pageState.signal?.aborted) return;
+  const y = filesScrollY, path = filesScrollPath;
+  filesScrollY = 0, filesScrollPath = '';
+  if (!(y > 0) || path !== state.curPath) return;
+  // 等这一帧把占位行渲染出来、页面重新有足够高度后再定位
+  requestAnimationFrame(() => window.scrollTo(0, y));
 }
 // 所有带 data-view 的导航项统一走视图切换
 $$('.nav-item[data-view]').forEach(b => b.addEventListener('click', () => switchView(b.dataset.view)));
@@ -303,7 +371,10 @@ async function applyRootDir(p) {
     });
     if (!r) return;
     state.rootDir = r.rootDir;
-    clearSearch(); loadList(''); toast('目录已修改');
+    // 换了根目录：旧的滚动位置对新目录的列表没有意义
+    filesScrollY = 0; filesScrollPath = '';
+    state.curPath = '';
+    toast('目录已修改');
     switchView('files');
   } catch (e) { toast(e.message); }
 }
@@ -313,13 +384,14 @@ async function applyRootDir(p) {
 function sortEntries(entries) {
   const mode = ($('#sort-select') || {}).value || 'time-desc';
   const dirFirst = (a, b) => (b.isDir - a.isDir);
-  const byName = (a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true });
+  const byName = (a, b) => fileNameCollator.compare(a.name, b.name);
   const bySize = (a, b) => (a.size || 0) - (b.size || 0);
   const byTime = (a, b) => (a.mtime || 0) - (b.mtime || 0);
   const key = mode.startsWith('name') ? byName : mode.startsWith('size') ? bySize : byTime;
   const asc = mode.endsWith('asc') ? 1 : -1;
   return entries.slice().sort((a, b) => dirFirst(a, b) || asc * key(a, b));
 }
+const fileNameCollator = new Intl.Collator('zh-CN', { numeric: true });
 function applyFilter(entries) {
   const f = ($('#filter-select') || {}).value || 'all';
   let out = entries;
@@ -357,16 +429,17 @@ function typeKind(e) {
   if (DOC_EXT.includes(ext)) return 'doc';
   return 'file';
 }
-function shareTagFor(rel, isDir) {
+function shareTagFor(rel) {
   const s = sharesMap[rel];
   if (!s) return '<span class="tag">未分享</span>';
   const inner = s.alive
     ? (s.expiresAt ? `<span class="tag blue">已分享 · ${fmtLeft(s.expiresAt)}</span>` : '<span class="tag green">已分享 · 永久</span>')
     : '<span class="tag red">已失效</span>';
-  return `<a class="tag-link" data-jump="${esc(s.token)}" title="点击查看分享详情">${inner}</a>`;
+  return `<button class="tag-link" type="button" data-jump="${esc(s.token)}" title="查看分享详情">${inner}</button>`;
 }
 function mkAction(text, cls, fn) {
   const b = document.createElement('button');
+  b.type = 'button';
   b.className = 'btn ' + cls; b.textContent = text;
   b.addEventListener('click', (ev) => { ev.stopPropagation(); fn(); });
   return b;
@@ -378,6 +451,9 @@ const icoEdit = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stro
 const icoLog = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`;
 const icoTrash = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
 const icoPin = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>`;
+const icoShare = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7M12 3v13m-4.5-8.5L12 3l4.5 4.5"/></svg>`;
+const icoDownload = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-4-4 4 4 4-4M4 17v3h16v-3"/></svg>`;
+const icoMore = `<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>`;
 function mkIconBtn(svg, title, cls, fn) {
   const b = document.createElement('button');
   b.type = 'button';
@@ -388,40 +464,54 @@ function mkIconBtn(svg, title, cls, fn) {
   b.addEventListener('click', (ev) => { ev.stopPropagation(); fn(); });
   return b;
 }
+function showFileStatus(title, description, label, action) {
+  $('#empty').classList.remove('hidden');
+  $('.table-wrap').classList.add('hidden');
+  $('#gallery').classList.add('hidden');
+  $('#empty-title').textContent = title;
+  $('#empty-description').textContent = description;
+  const button = $('#empty-action');
+  button.textContent = label || '';
+  button.onclick = action || null;
+  button.classList.toggle('hidden', !label);
+}
+
+function resetFileFilters() {
+  for (const id of ['#filter-select', '#size-select']) {
+    $(id).value = 'all';
+    try { localStorage.setItem('fh-' + id.slice(1), 'all'); } catch (e) {}
+  }
+  if (state.searching && searchResults) renderTable(searchResults, { search: true });
+  else loadList(state.curPath);
+}
+
 function renderTable(entries, opts) {
   const searchMode = !!(opts && opts.search);
+  const shown = searchMode ? applyFilter(sortEntries(entries)) : entries;
   const list = $('#list');
   if (!list) return;
-  const empty = $('#empty');
-  // 相册开关只在目录浏览时有意义：搜索结果固定渲染进表格
-  const gb = $('#btn-gallery');
-  if (gb) gb.classList.toggle('hidden', searchMode);
-  if (!entries.length) {
-    if (empty) {
-      empty.classList.remove('hidden');
-      const p = empty.querySelector('p');
-      if (p) p.textContent = searchMode ? '没有匹配的文件' : '这个文件夹是空的，把文件拖进来即可上传';
-    }
-  } else if (empty) {
-    empty.classList.add('hidden');
-  }
+  $('#file-layout').classList.toggle('hidden', searchMode);
+  $('#empty').classList.add('hidden');
   if (searchMode) {
     // 搜索结果量小（SEARCH_LIMIT 限制）：客户端排序筛选 + 全量渲染。
     // 搜索结果固定渲染进表格：强制显示表格并隐藏相册（否则结果进了一个
     // 仍被隐藏的容器，页面上什么都看不到）
-    const shown = applyFilter(sortEntries(entries));
     pageState = { items: shown, total: shown.length, hasMore: false, loading: false, search: true };
-    const wrap = document.querySelector('.table-wrap');
-    if (wrap) wrap.classList.remove('hidden');
-    const g = $('#gallery');
-    if (g) g.classList.add('hidden');
-    list.innerHTML = '';
-    shown.forEach(e => list.appendChild(buildRow(e, true)));
+    $('.table-wrap').classList.remove('hidden');
+    $('#gallery').classList.add('hidden');
+    list.replaceChildren(...shown.map(e => buildRow(e, true)));
   } else {
     pageState.search = false;
     if (galleryOn) renderGallery();
     else renderVirtual();
   }
+  if (!shown.length) {
+    const filtered = $('#filter-select').value !== 'all' || $('#size-select').value !== 'all';
+    if (filtered) showFileStatus('没有符合筛选条件的文件', '清除筛选条件后重新查看。', '清除筛选', resetFileFilters);
+    else if (searchMode) showFileStatus('没有找到文件', '请尝试其他关键词。');
+    else showFileStatus('这是一个空文件夹', '选择文件，或将文件拖到此页面。', '上传文件', () => $('#btn-upload').click());
+  }
+  $('#files-card').setAttribute('aria-busy', 'false');
   const ci = $('#count-info');
   if (ci) ci.textContent = searchMode ? `共 ${pageState.items.length} 个结果` : `共 ${pageState.total || pageState.items.length} 项`;
   updateBatchUI();
@@ -445,71 +535,78 @@ function syncListContainer() {
 }
 
 function applyGalleryBtn() {
-  const b = $('#btn-gallery');
-  if (!b) return;
-  b.textContent = galleryOn ? '列表' : '相册';
-  b.classList.toggle('btn-primary', galleryOn);
-  b.classList.toggle('btn-soft', !galleryOn);
+  $('#btn-list').setAttribute('aria-pressed', String(!galleryOn));
+  $('#btn-gallery').setAttribute('aria-pressed', String(galleryOn));
 }
 
+let galleryPage = null, galleryCount = 0;
 function renderGallery() {
   const g = $('#gallery');
   if (!g) return;
   syncListContainer();
   if (!galleryOn) return;
-  g.innerHTML = '';
+  if (galleryPage !== pageState) {
+    galleryPage = pageState;
+    galleryCount = 0;
+    g.replaceChildren();
+  }
+  g.querySelector('.g-more')?.remove();
   const frag = document.createDocumentFragment();
-  (pageState.items || []).forEach(e => {
+  pageState.items.slice(galleryCount).forEach(e => {
     const rel = joinPath(e.dirPath || '', e.name);
-    const tile = document.createElement('div');
+    const tile = document.createElement('button');
+    tile.type = 'button';
     tile.className = 'g-tile';
     const kind = typeKind(e);
-    const thumb = document.createElement('div');
+    const thumb = document.createElement('span');
     thumb.className = 'g-thumb';
     if (!e.isDir && kind === 'img') {
       const img = document.createElement('img');
       img.loading = 'lazy';
       img.decoding = 'async';
-      img.alt = e.name;
+      img.alt = '';
       img.src = BASE + '/api/download?path=' + encodeURIComponent(rel);
       thumb.appendChild(img);
     } else {
-      thumb.innerHTML = `<div class="fi ${kind === 'dir' ? 'dir' : 'k-' + kind}">${KIND_SVG[kind]}</div>`;
+      thumb.innerHTML = `<span class="fi ${kind === 'dir' ? 'dir' : 'k-' + kind}" aria-hidden="true">${KIND_SVG[kind]}</span>`;
     }
-    const cap = document.createElement('div');
+    const cap = document.createElement('span');
     cap.className = 'g-name';
     cap.textContent = e.name;
     cap.title = e.isDir ? e.name : `${e.name} · ${fmtSize(e.size)}`;
     tile.appendChild(thumb);
     tile.appendChild(cap);
     tile.addEventListener('click', () => {
-      if (e.isDir) { clearSearch(); loadList(rel); return; }
+      if (e.isDir) { loadList(rel); return; }
       if (extKindOf(e.name)) { openPreview(rel, e.name, e.size); return; }
       location.href = BASE + '/api/download?path=' + encodeURIComponent(rel);
     });
     frag.appendChild(tile);
   });
+  galleryCount = pageState.items.length;
   g.appendChild(frag);
   // 分页加载与表格共用同一 loadListMore；此处补一个「加载更多」入口
   if (pageState.hasMore) {
-    const more = document.createElement('div');
-    more.className = 'g-more';
-    more.textContent = `已加载 ${(pageState.items || []).length}/${pageState.total} 项，点击加载更多…`;
-    more.addEventListener('click', () => loadListMore(true));
+    const more = makeListMoreButton();
+    more.classList.add('g-more');
     g.appendChild(more);
   }
 }
 // 列表/相册统一刷新入口（数据变化后调用）
 function refreshListView() {
-  if (pageState.search) renderTable(pageState.items, { search: true });
+  if (pageState.search) renderTable(searchResults || [], { search: true });
   else renderTable(pageState.items);
 }
-on('#btn-gallery', 'click', () => {
-  galleryOn = !galleryOn;
+function setFileLayout(showGallery) {
+  if (galleryOn === showGallery) return;
+  galleryOn = showGallery;
+  selMap.clear();
   try { localStorage.setItem('fh-gallery', galleryOn ? '1' : '0'); } catch (e) {}
   applyGalleryBtn();
-  refreshListView();
-});
+  if (!pageState.loading) refreshListView();
+}
+on('#btn-list', 'click', () => setFileLayout(false));
+on('#btn-gallery', 'click', () => setFileLayout(true));
 applyGalleryBtn();
 
 /* ---------------- 虚拟滚动 + 分页加载 ----------------
@@ -520,7 +617,7 @@ const PAGE_SIZE = 500;
 // td 下边框 1px 未完全计入 box-sizing）。但行高会随视口变化：窄屏下操作按钮换行、
 // 文件名换行都会让真实行高变大，固定常数会让虚拟滚动的占位高度与实际不符，
 // 表现为滚动时跳行/出现空白。因此渲染后用真实 DOM 校准一次（见 measureRowHeight）。
-let VROW = 54.5;
+let VROW = 57;
 let pageState = { items: [], total: 0, hasMore: false, loading: false, search: false };
 const selMap = new Map(); // rel -> { path, name, isDir }
 
@@ -529,70 +626,99 @@ function buildRow(e, searchMode) {
   const tr = document.createElement('tr');
   const kind = typeKind(e);
   const typeText = e.isDir ? '文件夹' : fileExt(e.name);
-  const nameBlock = searchMode && e.path
-    ? `<div class="name-text">${esc(e.name)}</div><div class="path-sub">${esc(e.path)}</div>`
-    : `<div class="name-text">${esc(e.name)}</div>`;
+  const preview = !e.isDir && extKindOf(e.name);
+  const nameText = esc(e.name);
+  const nameBlock = e.isDir || preview
+    ? `<button class="name-text name-button" type="button" title="${nameText}">${nameText}</button>`
+    : `<div class="name-text dbl-rename" title="${nameText}">${nameText}</div>`;
+  const meta = e.isDir ? '文件夹' : fmtSize(e.size);
+  const date = fmtTime(e.mtime);
+  const selected = selMap.has(rel);
+  tr.classList.toggle('row-selected', selected);
   tr.innerHTML = `
-    <td class="th-check"><input type="checkbox" class="row-check" data-path="${esc(rel)}" data-name="${esc(e.name)}" data-isdir="${e.isDir ? 1 : 0}"></td>
+    <td class="th-check"><input type="checkbox" class="row-check" aria-label="选择 ${nameText}" data-path="${esc(rel)}"></td>
     <td><div class="td-name">
       <div class="fi ${kind === 'dir' ? 'dir' : 'k-' + kind}">${KIND_SVG[kind]}</div>
       <div class="main-col">${nameBlock}</div>
     </div></td>
     <td class="cell-dim cell-type">${esc(typeText)}</td>
-    <td class="cell-dim cell-size">${e.isDir ? '—' : fmtSize(e.size)}</td>
-    <td class="cell-dim cell-time">${fmtTime(e.mtime)}</td>
-    <td>${shareTagFor(rel, e.isDir)}</td>
-    <td><div class="cell-actions"></div></td>`;
+    <td class="cell-dim cell-size">${e.isDir ? '—' : meta}</td>
+    <td class="cell-dim cell-time">${date}</td>
+    <td class="cell-share">${shareTagFor(rel)}</td>
+    <td class="th-actions"><div class="cell-actions"></div></td>`;
+  const caption = document.createElement('span');
+  caption.className = searchMode ? 'path-sub' : 'mobile-meta';
+  caption.textContent = searchMode ? e.path : `${meta} · ${date}`;
+  if (searchMode) caption.title = e.path;
+  tr.querySelector('.main-col').append(caption);
   // 勾选状态来自 selMap：虚拟滚动下 DOM 只保留可见行，勾选必须存数据层
   const cb = tr.querySelector('.row-check');
   if (cb) {
-    cb.checked = selMap.has(rel);
+    cb.checked = selected;
     cb.addEventListener('change', () => {
       if (cb.checked) selMap.set(rel, { path: rel, name: e.name, isDir: !!e.isDir });
       else selMap.delete(rel);
+      tr.classList.toggle('row-selected', cb.checked);
       updateBatchUI();
     });
   }
   const actions = tr.querySelector('.cell-actions');
-  const open = () => { clearSearch(); loadList(rel); };
-  if (e.isDir) {
-    tr.querySelector('.td-name').classList.add('clickable');
-    tr.querySelector('.name-text').addEventListener('click', open);
-    actions.appendChild(mkAction('打开', 'btn-soft mini', open));
-    actions.appendChild(mkAction('分享', 'btn-soft mini', () => openShare(rel, e.name, null)));
-    actions.appendChild(mkAction('重命名', 'btn-soft mini', () => renameItem(rel, e.name)));
-    actions.appendChild(mkAction('移动', 'btn-soft mini', () => moveItem(rel, e.name, e.isDir)));
-    actions.appendChild(mkAction('删除', 'btn-soft mini btn-danger', () => delItem(rel, e.name, true)));
-  } else {
-    // 双击文件名直接重命名
-    const nt = tr.querySelector('.name-text');
-    nt.classList.add('dbl-rename');
-    nt.addEventListener('dblclick', () => renameItem(rel, e.name));
-    actions.appendChild(mkAction('分享', 'btn-soft mini', () => openShare(rel, e.name, e.size)));
-    // 图片/视频/音频可直接预览（浏览器端渲染，服务端只透传文件流）
-    if (extKindOf(e.name)) actions.appendChild(mkAction('预览', 'btn-soft mini', () => openPreview(rel, e.name, e.size)));
-    actions.appendChild(mkAction('下载', 'btn-soft mini', () => {
-      location.href = BASE + '/api/download?path=' + encodeURIComponent(rel);
-    }));
-    actions.appendChild(mkAction('重命名', 'btn-soft mini', () => renameItem(rel, e.name)));
-    actions.appendChild(mkAction('移动', 'btn-soft mini', () => moveItem(rel, e.name, e.isDir)));
-    actions.appendChild(mkAction('删除', 'btn-soft mini btn-danger', () => delItem(rel, e.name, false)));
-  }
+  const open = e.isDir ? () => loadList(rel) : preview ? () => openPreview(rel, e.name, e.size) : null;
+  const rename = () => renameItem(rel, e.name);
+  const share = () => openShare(rel, e.name, e.isDir ? null : e.size);
+  const download = () => { location.href = BASE + '/api/download?path=' + encodeURIComponent(rel); };
+  const name = tr.querySelector('.name-text');
+  if (open) name.addEventListener('click', open);
+  else name.addEventListener('dblclick', rename);
+  if (!e.isDir) actions.append(mkIconBtn(icoDownload, '下载', 'row-quick', download));
+  actions.append(mkIconBtn(icoShare, '分享', 'row-quick', share));
+  const more = mkIconBtn(icoMore, '更多操作', 'row-more', () => {
+    const options = [];
+    if (open) options.push([e.isDir ? '打开文件夹' : '预览', open]);
+    if (!e.isDir) options.push(['下载', download]);
+    options.push(['分享', share], ['重命名', rename], ['移动', () => moveItem(rel, e.name, e.isDir)],
+      ['移入回收站', () => delItem(rel, e.name, e.isDir), 'btn-danger']);
+    showRowMenu(more, e.name, options);
+  });
+  more.setAttribute('aria-haspopup', 'dialog');
+  more.setAttribute('aria-label', `${e.name}的更多操作`);
+  actions.append(more);
   return tr;
 }
 
+function showRowMenu(anchor, label, options) {
+  const dialog = $('#row-menu');
+  $('#row-menu-title').textContent = label;
+  const actions = $('#row-menu-actions');
+  actions.replaceChildren(...options.map(([text, action, style = '']) =>
+    mkAction(text, 'row-menu-button ' + style, () => { dialog.close(); action(); })
+  ));
+  dialog.showModal();
+  const rect = anchor.getBoundingClientRect();
+  const x = Math.max(12, rect.right - dialog.offsetWidth);
+  const y = Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - dialog.offsetHeight - 12));
+  dialog.style.setProperty('--menu-x', `${x}px`);
+  dialog.style.setProperty('--menu-y', `${y}px`);
+  actions.firstElementChild.focus();
+}
+on('#row-menu-close', 'click', () => $('#row-menu').close());
+on('#row-menu', 'click', e => { if (e.target === e.currentTarget) e.currentTarget.close(); });
+
 // 只渲染可见窗口内的行，上下用占位行撑出完整滚动高度
-function renderVirtual(depth) {
+let renderedRange = null;
+function renderVirtual(depth, scrolling = false) {
   const list = $('#list');
-  if (!list || pageState.search) return;
+  if (!list || pageState.search || (pageState.loading && !pageState.items.length) || !$('#empty').classList.contains('hidden')) return;
   syncListContainer();
   const items = pageState.items || [];
-  if (!items.length) { list.innerHTML = ''; return; }
+  if (!items.length) { renderedRange = null; list.innerHTML = ''; return; }
   const rect = list.getBoundingClientRect();
   const top = Math.max(0, -rect.top);
-  const first = Math.max(0, Math.floor(top / VROW) - 5);
+  const first = Math.min(items.length - 1, Math.max(0, Math.floor(top / VROW) - 5));
   const count = Math.ceil(window.innerHeight / VROW) + 10;
   const last = Math.min(items.length, first + count);
+  if (scrolling && renderedRange?.items === items && renderedRange.first === first && renderedRange.last === last) return;
+  renderedRange = { items, first, last };
   const frag = document.createDocumentFragment();
   if (first > 0) frag.appendChild(vSpacer(first * VROW));
   for (let i = first; i < last; i++) frag.appendChild(buildRow(items[i], false));
@@ -625,23 +751,36 @@ function vSpacer(h) {
 function vMoreRow() {
   const tr = document.createElement('tr');
   tr.className = 'vmore';
-  tr.innerHTML = `<td colspan="7">已加载 ${pageState.items.length}/${pageState.total} 项，点击加载更多…</td>`;
-  tr.addEventListener('click', () => loadListMore(true));
+  const td = document.createElement('td');
+  td.colSpan = 7;
+  td.append(makeListMoreButton());
+  tr.append(td);
   return tr;
+}
+function makeListMoreButton() {
+  const button = mkAction('', 'btn-soft mini list-more', () => loadListMore(true));
+  updateListMoreButton(button);
+  return button;
+}
+function updateListMoreButton(button) {
+  const { loading, loadFailed, items, total } = pageState;
+  button.textContent = loading ? '正在加载…' : loadFailed ? '加载失败，点击重试' : `加载更多 · ${items.length} / ${total}`;
+  button.setAttribute('aria-disabled', String(loading));
+  button.setAttribute('aria-busy', String(loading));
 }
 let vRaf = 0;
 function scheduleVirtual() {
   // 相册模式：可见视图不依赖表格虚拟滚动，避免每帧空转重建隐藏的表格
-  if (pageState.search || galleryOn || vRaf) return;
-  vRaf = requestAnimationFrame(() => { vRaf = 0; renderVirtual(); });
+  if (curView !== 'files' || pageState.search || galleryOn || vRaf) return;
+  vRaf = requestAnimationFrame(() => { vRaf = 0; if (curView === 'files') renderVirtual(0, true); });
 }
 window.addEventListener('scroll', () => { scheduleVirtual(); loadListMore(false); }, { passive: true });
-window.addEventListener('resize', () => scheduleVirtual());
+window.addEventListener('resize', () => { renderedRange = null; scheduleVirtual(); });
 async function refreshShares() {
   try {
-    const d = await api(BASE + '/api/shares');
+    const d = await api(BASE + '/api/shares?summary=1');
     if (!d) return;
-    const m = {};
+    const m = Object.create(null);
     d.shares.forEach(s => {
       const old = m[s.relPath];
       if (!old) { m[s.relPath] = s; return; }
@@ -656,44 +795,60 @@ async function refreshShares() {
     sharesMap = m;
   } catch (e) {}
 }
-// 列表请求序号：连续切换目录时，晚到的旧响应不得覆盖新目录的数据
-let listSeq = 0;
+// 目录首页、续页和搜索共用当前视图的取消信号。
+let fileViewRequest = null;
+function startFileViewRequest() {
+  fileViewRequest?.abort();
+  fileViewRequest = new AbortController();
+  return fileViewRequest.signal;
+}
+
 async function loadList(p) {
-  const seq = ++listSeq;
+  if (curView !== 'files') return;
+  clearSearch();
+  const signal = startFileViewRequest();
   state.curPath = p || '';
+  renderCrumb(state.curPath);
   try { localStorage.setItem('fh-path', state.curPath); } catch (e) {}
   selMap.clear();
-  pageState = { items: [], total: 0, hasMore: false, loading: true, search: false, path: state.curPath, offset: 0 };
+  pageState = { items: [], names: new Set(), total: 0, hasMore: false, loading: true,
+    search: false, path: state.curPath, offset: 0, signal };
+  $('#count-info').textContent = '正在读取…';
+  $('#files-card').setAttribute('aria-busy', 'true');
+  $('#file-layout').classList.remove('hidden');
+  showFileStatus('正在读取文件', '');
+  updateBatchUI();
   try {
-    const d = await fetchList(0, state.curPath);
-    if (seq !== listSeq) return; // 已切换到别的目录：过期响应整包丢弃
+    const d = await fetchList(0, state.curPath, signal);
+    if (signal.aborted) return;
     if (!d) { pageState.loading = false; return; }
     renderCrumb(d.path);
     d.entries.forEach(e => { e.dirPath = d.path; });
-    state.entries = d.entries;
     pageState.items = d.entries;
+    pageState.names = new Set(d.entries.map(e => e.name));
     pageState.offset = d.entries.length;
     pageState.total = d.total != null ? d.total : d.entries.length;
     pageState.hasMore = !!d.hasMore;
     pageState.loading = false;
     renderTable(pageState.items);
   } catch (e) {
-    if (seq !== listSeq) return;
+    if (signal.aborted) return;
     pageState.loading = false;
     // 恢复的目录可能已被改名/删除（400/404）：自动回根目录自愈，
     // 不再停留 在空白表格上且 fh-path 永不清除的旧状态
     if (state.curPath && (e.status === 400 || e.status === 404)) {
       try { localStorage.removeItem('fh-path'); } catch (err) {}
       toast('原目录不可访问，已返回根目录');
-      loadList('');
-      return;
+      return loadList('');
     }
-    toast(e.message);
+    $('#count-info').textContent = '读取失败';
+    $('#files-card').setAttribute('aria-busy', 'false');
+    showFileStatus('无法读取文件', e.message, '重试', () => loadList(state.curPath));
   }
 }
 // 带排序/筛选/分页参数拉取目录（服务端排序保证跨页次序稳定）。
 // path 显式传入：追加下一页时锁定发起时的目录，中途切目录不会串页
-function fetchList(offset, path) {
+function fetchList(offset, path, signal) {
   const q = new URLSearchParams();
   q.set('path', path != null ? path : state.curPath);
   q.set('offset', String(offset));
@@ -701,70 +856,96 @@ function fetchList(offset, path) {
   q.set('sort', (($('#sort-select') || {}).value) || 'time-desc');
   q.set('filter', (($('#filter-select') || {}).value) || 'all');
   q.set('size', (($('#size-select') || {}).value) || 'all');
-  return api(BASE + '/api/list?' + q.toString());
+  return api(BASE + '/api/list?' + q.toString(), { signal });
 }
 // 追加下一页（滚动接近底部自动触发；force 供「点击加载更多」）
 async function loadListMore(force) {
-  if (pageState.search || pageState.loading || !pageState.hasMore) return;
-  // 目录已切换：旧目录的追加请求直接放弃（旧版会把上一目录的行追加进来，点开 404）
-  if ((pageState.path || '') !== state.curPath) { pageState.hasMore = false; return; }
-  if (!force && window.innerHeight + window.scrollY < document.body.scrollHeight - 600) return;
-  pageState.loading = true;
+  const page = pageState;
+  if (curView !== 'files' || state.searching || page.loading || !page.hasMore || page.signal.aborted) return;
+  if (!force && (page.loadFailed || window.innerHeight + window.scrollY < document.body.scrollHeight - 600)) return;
+  const restoreFocus = document.activeElement.matches('.list-more');
+  page.loading = true;
+  $$('.list-more').forEach(updateListMoreButton);
   try {
     // 偏移量必须按「服务端返回的条数」推进，不能用本地已去重的 items.length：
     // 期间目录里有增删时服务端排序会整体位移，用 items.length 会跳行/重复，
     // items 永远追不上 total，「加载更多」卡住
-    const d = await fetchList(pageState.offset, pageState.path);
-    if ((pageState.path || '') !== state.curPath) { pageState.loading = false; return; }
+    const d = await fetchList(page.offset, page.path, page.signal);
+    if (page.signal.aborted) return;
     if (d && d.entries) {
-      pageState.offset += d.entries.length;
-      const seen = new Set(pageState.items.map(x => x.name));
+      page.offset += d.entries.length;
       d.entries.forEach(e => {
         e.dirPath = d.path;
-        if (!seen.has(e.name)) pageState.items.push(e);
+        if (page.names.has(e.name)) return;
+        page.names.add(e.name);
+        page.items.push(e);
       });
-      pageState.total = d.total != null ? d.total : pageState.items.length;
-      pageState.hasMore = !!d.hasMore;
-      pageState.loading = false;
+      page.total = d.total != null ? d.total : page.items.length;
+      page.hasMore = !!d.hasMore;
+      page.loading = false;
+      page.loadFailed = false;
       if (galleryOn) renderGallery(); else renderVirtual();
+      if (restoreFocus && document.activeElement === document.body) {
+        const more = $(galleryOn ? '#gallery .list-more' : '#list .list-more');
+        (more || $('#count-info')).focus({ preventScroll: true });
+      }
       const ci = $('#count-info');
-      if (ci) ci.textContent = `共 ${pageState.total} 项`;
+      if (ci) ci.textContent = `共 ${page.total} 项`;
       updateBatchUI();
-      return;
     }
-  } catch (e) { /* 静默，下次滚动重试 */ }
-  pageState.loading = false;
+  } catch (e) {
+    if (!page.signal.aborted) {
+      page.loadFailed = true;
+      toast(e.message || '暂时无法加载更多文件', 'error');
+    }
+  } finally {
+    page.loading = false;
+    if (page === pageState && !page.signal.aborted) $$('.list-more').forEach(updateListMoreButton);
+  }
 }
 
 /* ---------------- 面包屑 ---------------- */
 function renderCrumb(p) {
   const c = $('#crumb'); if (!c) return;
-  c.innerHTML = '';
-  const root = document.createElement('button');
-  root.textContent = '所有文件';
-  root.addEventListener('click', () => { clearSearch(); loadList(''); });
-  c.appendChild(root);
+  c.replaceChildren();
+  c.classList.toggle('hidden', !p);
   const title = $('#page-title');
-  if (p) {
-    p.split('/').filter(Boolean).forEach((seg, i, arr) => {
-      const sep = document.createElement('span'); sep.className = 'sep'; sep.textContent = '›';
-      c.appendChild(sep);
-      const b = document.createElement('button');
-      b.textContent = seg;
-      if (i === arr.length - 1) b.className = 'cur';
-      else b.addEventListener('click', () => { clearSearch(); loadList(arr.slice(0, i + 1).join('/')); });
-      c.appendChild(b);
-    });
-    if (title) title.textContent = p.split('/').filter(Boolean).pop();
-  } else if (title) {
-    title.textContent = '文件列表';
-  }
+  const parts = p.split('/').filter(Boolean);
+  title.textContent = parts.at(-1) || '所有文件';
+  if (!parts.length) return;
+  const root = document.createElement('button');
+  root.type = 'button';
+  root.textContent = '所有文件';
+  root.addEventListener('click', () => loadList(''));
+  c.appendChild(root);
+  parts.forEach((seg, i) => {
+    const sep = document.createElement('span');
+    sep.className = 'sep'; sep.textContent = '›'; sep.setAttribute('aria-hidden', 'true');
+    const current = i === parts.length - 1;
+    const part = document.createElement(current ? 'span' : 'button');
+    part.textContent = seg;
+    if (current) {
+      part.className = 'cur';
+      part.setAttribute('aria-current', 'location');
+    } else {
+      part.type = 'button';
+      part.addEventListener('click', () => loadList(parts.slice(0, i + 1).join('/')));
+    }
+    c.append(sep, part);
+  });
 }
 
 /* ---------------- 搜索 ---------------- */
-let searchTimer = null;
-on('#search-input', 'input', () => {
+let searchTimer = null, searchResults = null;
+on('#search-input', 'input', (e) => {
   clearTimeout(searchTimer);
+  if (!e.target.value.trim()) {
+    if (state.searching) loadList(state.curPath);
+    return;
+  }
+  state.searching = true;
+  searchResults = null;
+  fileViewRequest?.abort();
   searchTimer = setTimeout(runSearch, 350);
 });
 // 记住排序/筛选选择：刷新后保持上次的列表视图偏好（纯前端，无服务端开销）
@@ -791,54 +972,70 @@ document.addEventListener('keydown', (e) => {
 on('#search-input', 'keydown', (e) => {
   if (e.key === 'Escape' && e.target.value) {
     e.stopPropagation();
-    clearSearch(); loadList(state.curPath);
+    loadList(state.curPath);
   }
 });
 async function runSearch() {
   const si = $('#search-input');
   const q = si ? si.value.trim() : '';
-  if (!q) { if (state.searching) { clearSearch(); loadList(state.curPath); } return; }
-  state.searching = true;
+  if (!q || curView !== 'files') return;
+  const signal = startFileViewRequest();
   const sc = $('#search-clear'); if (sc) sc.classList.remove('hidden');
-  const title = $('#page-title'); if (title) title.textContent = `搜索“${q}”`;
+  const title = $('#page-title'); title.textContent = '搜索结果';
+  const crumb = $('#crumb');
+  crumb.textContent = `搜索“${q}”`;
+  crumb.classList.remove('hidden');
+  $('.files-head .actions-row').classList.add('hidden');
+  $('#file-layout').classList.add('hidden');
+  $('#files-card').setAttribute('aria-busy', 'true');
+  $('#count-info').textContent = '正在搜索…';
+  selMap.clear();
+  updateBatchUI();
+  showFileStatus('正在搜索文件', '');
   try {
-    const d = await api(BASE + '/api/search?q=' + encodeURIComponent(q));
-    if (!d) return;
-    const crumb = $('#crumb');
-    if (crumb) crumb.innerHTML = `<span class="cur">全盘搜索 · ${d.results.length} 个结果${d.truncated ? '（已达上限，请细化关键词）' : ''}</span>`;
+    const d = await api(BASE + '/api/search?q=' + encodeURIComponent(q), { signal });
+    if (!d || signal.aborted) return;
+    searchResults = d.results;
+    if (d.truncated) crumb.textContent += ' · 已达上限，请细化关键词';
     // 切换可见行集时必须清空选择：selMap 原先只在 loadList / 取消选择里清空，
     // 于是「在 A 目录勾了几行 → 去搜索」后批量栏仍显示已选 N 项，
     // 而显示的行一个都没勾上，此时点批量删除/批量分享/打包下载
     // 作用的是用户已经看不见的 A 目录路径
     selMap.clear();
     updateBatchUI();
-    renderTable(d.results, { search: true });
-  } catch (e) { toast(e.message); }
+    renderTable(searchResults, { search: true });
+  } catch (e) {
+    if (signal.aborted) return;
+    $('#count-info').textContent = '搜索失败';
+    $('#files-card').setAttribute('aria-busy', 'false');
+    showFileStatus('无法完成搜索', e.message, '重试', runSearch);
+  }
 }
 function clearSearch() {
+  clearTimeout(searchTimer);
+  searchResults = null;
   state.searching = false;
   const si = $('#search-input'); if (si) si.value = '';
   const sc = $('#search-clear'); if (sc) sc.classList.add('hidden');
+  $('.files-head .actions-row').classList.remove('hidden');
 }
-on('#search-clear', 'click', () => { clearSearch(); loadList(state.curPath); });
-on('#sort-select', 'change', () => {
-  if (state.searching) { const si = $('#search-input'); if (si && si.value.trim()) runSearch(); }
-  else loadList(state.curPath);
-});
-on('#filter-select', 'change', () => {
-  if (state.searching) { const si = $('#search-input'); if (si && si.value.trim()) runSearch(); }
-  else loadList(state.curPath);
-});
-on('#size-select', 'change', () => {
-  if (state.searching) { const si = $('#search-input'); if (si && si.value.trim()) runSearch(); }
-  else loadList(state.curPath);
+on('#search-clear', 'click', () => loadList(state.curPath));
+['#sort-select', '#filter-select', '#size-select'].forEach(sel => {
+  on(sel, 'change', () => {
+    if (!state.searching) return loadList(state.curPath);
+    if (!searchResults) return;
+    selMap.clear();
+    renderTable(searchResults, { search: true });
+  });
 });
 
 /* ---------------- 重命名 / 删除 / 新建文件夹 ---------------- */
 const dirNameOf = (rel) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
 async function doMove(from, to, label) {
   if (!to || to === from) return;
-  if (to.includes('..')) return toast('路径不合法');
+  // 只拦「.. / . / 空的路径段」。旧实现按子串查 ".."：文件名里带两个点的
+  // （报告..终版.docx、v1..2.txt）一律被当成路径穿越拒掉，这类文件根本没法重命名
+  if (to.split('/').some(seg => seg === '..' || seg === '.' || seg === '')) return toast('名称或路径不合法');
   try {
     await api(BASE + '/api/move', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -868,12 +1065,23 @@ function openMovePicker(startAbs, title, cb) {
   m.classList.remove('hidden');
   loadDir(startAbs || '', '#move-crumb', '#move-list', moveState);
 }
-// 绝对路径 -> 相对根目录；不在根目录内返回 null
+// 绝对路径 -> 相对根目录；不在根目录内返回 null。
+// 判定必须落在「路径段边界」上：根目录 /srv/files 与兄弟目录 /srv/files2 前半段相同，
+// 只用 startsWith 会把 /srv/files2 当成根内路径、切出 "2" —— 在移动选择器里选了
+// 兄弟目录，文件被静默移进根目录下一个叫 "2" 的位置
 function absToRel(abs) {
-  const root = (state.rootDir || '').replace(/[\\/]+$/, '');
-  let r = (abs || '').replace(/[\\/]+$/, '');
-  if (!root || !r.startsWith(root)) return null;
-  return r.slice(root.length).replace(/^[\\/]+/, '');
+  const strip = (s) => (s || '').replace(/[\\/]+$/, '');
+  const root = strip(state.rootDir), r = strip(abs);
+  if (!root || !r) return null;
+  // Windows / macOS 文件系统大小写不敏感：用户手输或浏览回来的路径，
+  // 大小写未必与配置里的根目录一致
+  const ci = state.platform === 'windows' || state.platform === 'darwin';
+  const a = ci ? r.toLowerCase() : r, b = ci ? root.toLowerCase() : root;
+  if (a !== b && !a.startsWith(b)) return null;
+  // 根目录之后必须紧跟分隔符（或到此为止），否则只是前缀同名的兄弟目录
+  const rest = r.slice(root.length);
+  if (rest && !/^[\\/]/.test(rest)) return null;
+  return rest.replace(/^[\\/]+/, '');
 }
 on('#move-ok', 'click', () => {
   const m = $('#move-modal');
@@ -903,22 +1111,52 @@ function getChecked() {
 }
 
 /* ---------------- 选中状态 / 批量操作 ---------------- */
+let zipPreparing = false;
+let batchOperation = null;
+if ('ResizeObserver' in window) {
+  new ResizeObserver(([entry]) => {
+    // 手机批量栏贴底，给表格末尾预留实际换行后的高度。
+    const height = entry.target.offsetHeight;
+    $('#view-files').style.setProperty('--batch-space', `${height ? height + 12 : 0}px`);
+  }).observe($('#batch-bar'));
+}
 function updateBatchUI() {
-  const sel = Array.from(selMap.values());
+  const selected = selMap.size;
   const bar = $('#batch-bar');
-  if (bar) bar.classList.toggle('hidden', sel.length === 0);
+  if (bar) bar.classList.toggle('hidden', selected === 0);
   const bc = $('#batch-count');
-  if (bc) bc.textContent = sel.length;
+  if (bc) bc.textContent = selected;
   const bs = $('#btn-share-new');
-  if (bs) bs.disabled = sel.length === 0;
+  if (bs) bs.classList.toggle('hidden', selected !== 1);
+  const batchShare = $('#batch-share');
+  if (batchShare) batchShare.classList.toggle('hidden', selected < 2);
   const bz = $('#batch-zip');
-  if (bz) bz.disabled = sel.length === 0;
+  if (bz) {
+    bz.disabled = selected === 0 || zipPreparing || !!batchOperation;
+    bz.textContent = zipPreparing ? '正在准备 ZIP…' : '下载 ZIP';
+    bz.setAttribute('aria-busy', String(zipPreparing));
+  }
+  for (const [id, label] of [['#batch-move', '移动'], ['#batch-del', '移入回收站']]) {
+    const button = $(id);
+    const active = batchOperation?.id === id;
+    button.disabled = !!batchOperation;
+    button.textContent = active ? `${batchOperation.done} / ${batchOperation.total} · ${label}中…` : label;
+    button.setAttribute('aria-busy', String(active));
+  }
+  bs.disabled = batchShare.disabled = !!batchOperation;
   const ca = $('#check-all');
   if (ca) {
     const total = pageState.items ? pageState.items.length : 0;
-    ca.checked = total > 0 && sel.length >= total;
-    ca.indeterminate = sel.length > 0 && sel.length < total;
+    ca.checked = total > 0 && selected >= total;
+    ca.indeterminate = selected > 0 && selected < total;
   }
+}
+function syncRowChecks() {
+  $$('#list .row-check').forEach(row => {
+    row.checked = selMap.has(row.dataset.path);
+    row.closest('tr').classList.toggle('row-selected', row.checked);
+  });
+  updateBatchUI();
 }
 on('#check-all', 'change', () => {
   const on_ = $('#check-all').checked;
@@ -936,15 +1174,11 @@ on('#check-all', 'change', () => {
   } else {
     selMap.clear();
   }
-  if (pageState.search) renderTable(pageState.items, { search: true });
-  else renderVirtual();
-  updateBatchUI();
+  syncRowChecks();
 });
 on('#batch-clear', 'click', () => {
   selMap.clear();
-  if (pageState.search) renderTable(pageState.items, { search: true });
-  else renderVirtual();
-  updateBatchUI();
+  syncRowChecks();
 });
 on('#btn-share-new', 'click', () => {
   const sel = getChecked();
@@ -994,6 +1228,32 @@ on('#batch-share', 'click', async () => {
   await refreshShares(); loadList(state.curPath);
 });
 on('#batch-close', 'click', () => { const m = $('#batch-modal'); if (m) m.classList.add('hidden'); });
+
+async function runBatchFileOperation(id, label, files, apply) {
+  if (batchOperation) return;
+  const operation = { id, done: 0, total: files.length };
+  batchOperation = operation;
+  updateBatchUI();
+  let succeeded = 0, failed = 0;
+  try {
+    for (const item of files) {
+      try {
+        const result = await apply(item);
+        if (result === null) return; // 登录失效或根目录已变更，api 已处理页面状态。
+        if (result) succeeded++; else failed++;
+      } catch (e) { failed++; }
+      operation.done++;
+      updateBatchUI();
+    }
+    toast(`${label}完成：成功 ${succeeded} 项${failed ? `，失败 ${failed} 项` : ''}`, failed ? 'error' : 'success');
+    await refreshShares();
+    await loadList(state.curPath);
+  } finally {
+    batchOperation = null;
+    updateBatchUI();
+  }
+}
+
 // 批量移动：文件夹选择器
 on('#batch-move', 'click', () => {
   const sel = getChecked();
@@ -1001,20 +1261,14 @@ on('#batch-move', 'click', () => {
   const startAbs = joinPath(state.rootDir || '', state.curPath || '');
   openMovePicker(startAbs, `移动 ${sel.length} 项到…`, async (abs) => {
     const dir = absToRel(abs);
-    if (dir === null) return toast('请选择根目录内的文件夹');
-    let ok = 0, fail = 0;
-    for (const s of sel) {
-      if (s.isDir && (dir === s.path || dir.startsWith(s.path + '/'))) { fail++; continue; } // 不能移入自身
-      try {
-        await api(BASE + '/api/move', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ from: s.path, to: dir ? dir + '/' + s.name : s.name })
-        });
-        ok++;
-      } catch (e) { fail++; }
-    }
-  toast(`移动完成：成功 ${ok}${fail ? '，失败 ' + fail : ''}`);
-  await refreshShares(); loadList(state.curPath);
+    if (dir === null) return toast('请选择根目录内的文件夹', 'error');
+    await runBatchFileOperation('#batch-move', '移动', sel, item => {
+      if (item.isDir && (dir === item.path || dir.startsWith(item.path + '/'))) return false;
+      return api(BASE + '/api/move', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: item.path, to: joinPath(dir, item.name) })
+      });
+    });
   });
 });
 // 批量删除
@@ -1022,54 +1276,29 @@ on('#batch-del', 'click', async () => {
   const sel = getChecked();
   if (!sel.length) return;
   if (!(await askConfirm('批量删除', `确定删除选中的 ${sel.length} 项？删除后进入回收站，可随时恢复。`))) return;
-  let ok = 0, fail = 0;
-  for (const s of sel) {
-    try {
-      await api(BASE + '/api/item?path=' + encodeURIComponent(s.path), { method: 'DELETE' });
-      ok++;
-    } catch (e) { fail++; }
-  }
-  toast(`删除完成：成功 ${ok}${fail ? `，失败 ${fail}` : ''}`);
-  await refreshShares(); loadList(state.curPath);
+  await runBatchFileOperation('#batch-del', '移入回收站', sel, item =>
+    api(BASE + '/api/item?path=' + encodeURIComponent(item.path), { method: 'DELETE' }));
 });
-// 批量打包下载：服务端流式 zip，不占服务器磁盘
+// 将 ZIP 流交给浏览器的下载管理器，避免在页面内构造整包 Blob。
 on('#batch-zip', 'click', async () => {
+  if (zipPreparing) return;
   const sel = getChecked();
   if (!sel.length) return toast('请先勾选要打包的内容');
+  zipPreparing = true;
+  updateBatchUI();
   try {
-    const r = await fetch(BASE + '/api/zip', {
+    const r = await api(BASE + '/api/zip/prepare', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ paths: sel.map(s => s.path) })
     });
-    if (!r.ok) {
-      let msg = '打包失败';
-      try { const j = await r.json(); if (j && j.error) msg = j.error; } catch (e) {}
-      return toast(msg);
-    }
-    const fname = sel.length === 1 ? sel[0].name + '.zip' : 'files.zip';
-    // 后端是流式 zip（单次可达 2000 项、无体积上限），blob() 会把整包灌进标签页内存，
-    // 选得多就直接把页面撑崩。支持文件选择器的浏览器改为直接写盘
-    if (window.showSaveFilePicker) {
-      try {
-        const fh = await window.showSaveFilePicker({ suggestedName: fname });
-        await r.body.pipeTo(fh.createWritable());
-        toast('ZIP 已写入所选文件；若有个别条目未能打包，压缩包内会附「_打包失败.txt」');
-        return;
-      } catch (e) {
-        if (e && e.name === 'AbortError') return; // 用户取消了保存对话框
-        // 其余失败（如权限/磁盘）落回下面的 blob 路径
-      }
-    }
-    const blob = await r.blob();
+    if (!r) return;
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = fname;
+    a.href = BASE + '/api/zip?ticket=' + encodeURIComponent(r.ticket);
+    a.download = '';
     document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-    // 服务端出错时头已经发了 200，无法再改状态码：缺哪些项写在包内的
-    // _打包失败.txt 里，这里如实提醒，不再报「已开始下载」这种无条件成功
-    toast('已开始下载 ZIP；如包内有 _打包失败.txt，说明有部分条目未打包成功');
-  } catch (e) { toast(e.message); }
+    toast('已请求下载 ZIP，请在浏览器的下载列表查看进度');
+  } catch (e) { toast(e.message, 'error'); }
+  finally { zipPreparing = false; updateBatchUI(); }
 });
 // 点击分享状态标签 → 跳转分享管理并定位该条目
 document.addEventListener('click', (e) => {
@@ -1079,12 +1308,18 @@ document.addEventListener('click', (e) => {
 });
 async function gotoShareDetail(token) {
   switchView('shares');
-  await new Promise(r => setTimeout(r, 400)); // 等 loadShares 渲染
-  const el = document.querySelector(`[data-token="${token}"]`);
-  if (el) {
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    el.classList.add('flash');
-    setTimeout(() => el.classList.remove('flash'), 2000);
+  // 等列表真正渲染出这一条再定位。此前是固定等 400ms：机器慢或网络抖动时列表
+  // 还没出来，定位落空；快的时候又要白等
+  const sel = `[data-token="${token}"]`;
+  for (let i = 0; i < 60; i++) {
+    const el = document.querySelector(sel);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      el.classList.add('flash');
+      setTimeout(() => el.classList.remove('flash'), 2000);
+      return;
+    }
+    await new Promise(r => setTimeout(r, 50));
   }
 }
 async function mkdirAction() {
@@ -1141,14 +1376,16 @@ function xhrSend(xhr, body, onProgress) {
       }
     };
     xhr.onerror = () => reject(new Error('网络错误'));
-    xhr.onabort = () => {
-      const err = new Error('已取消上传');
-      err.cancelled = true;
-      reject(err);
-    };
+    xhr.onabort = () => reject(cancelledError());
     currentUploadXhr = xhr;
     xhr.send(body);
   });
+}
+// 「用户点了取消上传」对应的错误：调用方据 err.cancelled 终止整个队列、不做重试
+function cancelledError() {
+  const err = new Error('已取消上传');
+  err.cancelled = true;
+  return err;
 }
 
 // uploadSimple 小文件：一次 multipart 直传
@@ -1158,6 +1395,17 @@ async function uploadSimple(file, dirPath, onProgress) {
   const xhr = new XMLHttpRequest();
   xhr.open('POST', BASE + '/api/upload?path=' + encodeURIComponent(dirPath));
   return xhrSend(xhr, fd, onProgress);
+}
+
+// abortChunkedUpload 上传以失败或取消告终时，让服务端作废会话并删掉已收的分片。
+// 不通知的话，分片文件会连同会话在服务器上滞留到 24 小时后才被回收——取消一个
+// 几十 GB 的上传，磁盘空间看起来「被吃掉了」，而列表里又看不到这个半成品。
+// 不 await：结果不影响前端接下来的提示；keepalive 让页面随即关闭/跳转时请求也能发出
+function abortChunkedUpload(id) {
+  if (!id) return;
+  try {
+    fetch(BASE + '/api/upload/chunk?id=' + encodeURIComponent(id), { method: 'DELETE', keepalive: true }).catch(() => {});
+  } catch (e) {}
 }
 
 // uploadChunked 大文件：init → 逐片顺序追加 → complete。
@@ -1176,57 +1424,66 @@ async function uploadChunked(file, dirPath, onProgress) {
     lastProg = n;
     if (onProgress) onProgress(n, file.size);
   };
-  for (;;) {
-    if (done < file.size) {
-      const end = Math.min(done + CHUNK_SIZE, file.size);
-      let attempt = 0, restart = false;
-      for (;;) {
-        try {
-          const xhr = new XMLHttpRequest();
-          xhr.open('PUT', BASE + '/api/upload/chunk?id=' + encodeURIComponent(id) + '&offset=' + done);
-          await xhrSend(xhr, file.slice(done, end), (loaded) => prog(done + loaded));
-          done = end;
-          break;
-        } catch (e) {
-          if (e.cancelled) throw e; // 用户取消：不再重试
-          if (e.status === 409 && e.data && typeof e.data.received === 'number') {
-            done = Math.min(e.data.received, file.size); // 按服务端真实进度续传
+  try {
+    for (;;) {
+      // 「取消上传」可能是在 init 请求期间点的：那时还没有 XHR 可中断，只有标志位。
+      // 不在这里补一次检查，整份文件会照常传完，最后还提示「上传已取消：完成 1」
+      if (uploadCancelled) throw cancelledError();
+      if (done < file.size) {
+        const end = Math.min(done + CHUNK_SIZE, file.size);
+        let attempt = 0, restart = false;
+        for (;;) {
+          try {
+            const xhr = new XMLHttpRequest();
+            xhr.open('PUT', BASE + '/api/upload/chunk?id=' + encodeURIComponent(id) + '&offset=' + done);
+            await xhrSend(xhr, file.slice(done, end), (loaded) => prog(done + loaded));
+            done = end;
             break;
+          } catch (e) {
+            if (e.cancelled) throw e; // 用户取消：不再重试
+            if (e.status === 409 && e.data && typeof e.data.received === 'number') {
+              done = Math.min(e.data.received, file.size); // 按服务端真实进度续传
+              break;
+            }
+            // 终止性失败：单片超限/总超限，服务端已作废会话，重试无意义
+            if (e.status === 413 || (e.data && e.data.code === 'ABORTED')) throw e;
+            if (e.status === 404 && (e.data && (e.data.code === 'NO_SESSION' || e.data.code === 'NO_DIR'))) {
+              if (e.data.code === 'NO_DIR') throw e; // 目录没了，重传也不会成功
+              if (++restarts > 3) throw e;
+              restart = true;
+              break;
+            }
+            if (++attempt >= CHUNK_RETRY) throw e;
+            await new Promise(r => setTimeout(r, 600 * attempt));
           }
-          // 终止性失败：单片超限/总超限，服务端已作废会话，重试无意义
-          if (e.status === 413 || (e.data && e.data.code === 'ABORTED')) throw e;
-          if (e.status === 404 && (e.data && (e.data.code === 'NO_SESSION' || e.data.code === 'NO_DIR'))) {
-            if (e.data.code === 'NO_DIR') throw e; // 目录没了，重传也不会成功
-            if (++restarts > 3) throw e;
-            restart = true;
-            break;
-          }
-          if (++attempt >= CHUNK_RETRY) throw e;
-          await new Promise(r => setTimeout(r, 600 * attempt));
         }
-      }
-      if (restart) {
-        const again = await api(BASE + '/api/upload/init', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ dir: dirPath, name: file.name, size: file.size })
-        });
-        id = again.id; done = 0; prog(0);
-      }
-      continue;
-    }
-    // 全部字节已送达，请求落盘生效；分片不完整（校验失败）时按服务端进度补传
-    try {
-      await api(BASE + '/api/upload/complete?id=' + encodeURIComponent(id), {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
-      });
-      return;
-    } catch (e) {
-      if (e.data && typeof e.data.received === 'number' && e.data.received < file.size) {
-        done = e.data.received;
+        if (restart) {
+          const again = await api(BASE + '/api/upload/init', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ dir: dirPath, name: file.name, size: file.size })
+          });
+          id = again.id; done = 0; prog(0);
+        }
         continue;
       }
-      throw e;
+      // 全部字节已送达，请求落盘生效；分片不完整（校验失败）时按服务端进度补传
+      try {
+        await api(BASE + '/api/upload/complete?id=' + encodeURIComponent(id), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+        });
+        return;
+      } catch (e) {
+        if (e.data && typeof e.data.received === 'number' && e.data.received < file.size) {
+          done = e.data.received;
+          continue;
+        }
+        throw e;
+      }
     }
+  } catch (e) {
+    // 走到这里说明整次上传以失败或取消告终（重试耗尽 / 用户取消 / 服务端已作废会话）
+    abortChunkedUpload(id);
+    throw e;
   }
 }
 
@@ -1713,7 +1970,7 @@ on('#btn-gen', 'click', async () => {
     const hlTag = r.share.hotlink ? `<span class="tag">防盗链已开启</span>` : '';
     $('#share-meta').innerHTML = leftTag + cntTag + pwTag + modeTag + aliasTag + hlTag +
       `<span class="tag">${esc(url.split('://')[0].toUpperCase())} 协议</span>` +
-      `<br>到期时间：${fmtTime(r.share.expiresAt)}` +
+      `<br>到期时间：${r.share.expiresAt ? fmtTime(r.share.expiresAt) : '永久有效'}` +
       (r.share.hasPw ? `<br>提示：链接本身不含密码，请把密码单独告知对方` : '');
     const result = $('#share-result');
     result.classList.remove('hidden');
@@ -1735,71 +1992,73 @@ on('#btn-copy', 'click', async () => {
 let statsDays = null;
 async function loadStats() {
   const cv = $('#stats-chart');
-  if (!cv) return;
+  const stateLabel = $('#stats-state');
+  const legend = $('#stats-legend');
+  const summary = $('#stats-summary');
   try {
     const d = await api(BASE + '/api/stats');
     if (!d) return;
     statsDays = d.days || [];
-    drawStatsChart();
     const totals = statsDays.reduce((a, x) => ({ dl: a.dl + (x.downloads || 0), fail: a.fail + (x.fails || 0), pv: a.pv + (x.previews || 0) }), { dl: 0, fail: 0, pv: 0 });
-    const sm = $('#stats-summary');
-    if (sm) sm.textContent = `下载 ${totals.dl} 次 · 预览 ${totals.pv} 次 · 失败 ${totals.fail} 次`;
-  } catch (e) { /* 统计加载失败不打扰主流程 */ }
+    const hasActivity = totals.dl + totals.pv + totals.fail > 0;
+    summary.textContent = hasActivity ? `下载 ${totals.dl} · 预览 ${totals.pv} · 失败 ${totals.fail}` : '';
+    stateLabel.textContent = '最近 30 天还没有分享访问记录';
+    stateLabel.classList.toggle('hidden', hasActivity);
+    cv.classList.toggle('hidden', !hasActivity);
+    legend.classList.toggle('hidden', !hasActivity);
+    if (hasActivity) drawStatsChart();
+  } catch (e) {
+    statsDays = null;
+    summary.textContent = '';
+    stateLabel.textContent = '暂时无法读取访问统计';
+    stateLabel.classList.remove('hidden');
+    cv.classList.add('hidden');
+    legend.classList.add('hidden');
+  }
 }
 function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || '#888';
 }
 function drawStatsChart() {
   const cv = $('#stats-chart');
-  if (!cv || !statsDays) return;
+  if (!cv || !statsDays || curView !== 'shares' || cv.classList.contains('hidden')) return;
   const dpr = window.devicePixelRatio || 1;
-  const W = cv.clientWidth || cv.parentElement.clientWidth || 600;
-  const H = 150;
+  const W = cv.clientWidth;
+  const H = cv.clientHeight;
+  if (!W || !H) return;
   cv.width = W * dpr; cv.height = H * dpr;
-  cv.style.height = H + 'px';
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
-  const padL = 8, padR = 8, padT = 10, padB = 22;
+  const padL = 16, padR = 16, padT = 18, padB = 24;
   const n = statsDays.length || 1;
   const slot = (W - padL - padR) / n;
-  const barW = Math.max(2, Math.min(14, slot * 0.55));
+  const barW = Math.max(2, Math.min(18, slot * .55));
   const innerH = H - padT - padB;
-  const maxV = Math.max(1, ...statsDays.map(d => Math.max(d.downloads || 0, d.fails || 0)));
-  const cBlue = cssVar('--primary'), cRed = cssVar('--red'), cDim = cssVar('--t3'), cLine = cssVar('--line');
-  // 网格线（1/2、满值两条）
+  const series = [['downloads', cssVar('--primary')], ['previews', cssVar('--purple')], ['fails', cssVar('--red')]];
+  const maxV = Math.max(1, ...statsDays.map(d => series.reduce((total, [key]) => total + (d[key] || 0), 0)));
+  const cDim = cssVar('--t3'), cLine = cssVar('--line');
   ctx.strokeStyle = cLine; ctx.lineWidth = 1;
-  [0.5, 1].forEach(f => {
+  [0, .5, 1].forEach(f => {
     const y = Math.round(padT + innerH * (1 - f)) + .5;
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
   });
   statsDays.forEach((d, i) => {
     const cx = padL + slot * i + slot / 2;
-    const dh = (d.downloads || 0) / maxV * innerH;
-    if (dh > 0) {
-      ctx.fillStyle = cBlue;
-      // 下载与失败并排：失败画在右侧细条
-      ctx.fillRect(cx - barW - 1, padT + innerH - dh, barW, dh);
+    let y = padT + innerH;
+    for (const [key, color] of series) {
+      const h = (d[key] || 0) / maxV * innerH;
+      y -= h;
+      ctx.fillStyle = color;
+      ctx.fillRect(cx - barW / 2, y, barW, h);
     }
-    const fh = (d.fails || 0) / maxV * innerH;
-    if (fh > 0) {
-      ctx.fillStyle = cRed;
-      ctx.fillRect(cx + 1, padT + innerH - fh, Math.max(2, barW * 0.5), fh);
-    }
-    // 每 5 天一个日期刻度（Go JSON 字段为小写 date）
-    if (i % 5 === 0 || i === n - 1) {
+    if ((i % 5 === 0 && n - i > 4) || i === n - 1) {
       ctx.fillStyle = cDim;
       ctx.font = '10px sans-serif';
       ctx.textAlign = 'center';
       ctx.fillText(d.date, cx, H - 8);
     }
   });
-  if (!statsDays.some(d => (d.downloads || 0) + (d.fails || 0) > 0)) {
-    ctx.fillStyle = cDim;
-    ctx.font = '12px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('最近 30 天还没有分享访问记录', W / 2, H / 2);
-  }
 }
 window.addEventListener('resize', () => { if (statsDays) drawStatsChart(); });
 
@@ -1855,11 +2114,13 @@ function updateShareBatchUI() {
   const boxes = $$('#mgr-list .share-check');
   const sel = boxes.filter(c => c.checked);
   const btn = $('#share-batch-revoke');
-  if (btn) btn.disabled = sel.length === 0;
+  btn.disabled = sel.length === 0;
+  btn.classList.toggle('hidden', btn.disabled);
   const cnt = $('#share-count');
-  if (cnt) cnt.textContent = `共 ${allShares.length} 条 · 显示 ${filteredShares().length} 条`;
+  cnt.textContent = boxes.length === allShares.length ? `共 ${allShares.length} 条分享` : `显示 ${boxes.length} / ${allShares.length} 条`;
   const all = $('#share-check-all');
   if (all) {
+    all.disabled = boxes.length === 0;
     all.checked = boxes.length > 0 && sel.length === boxes.length;
     all.indeterminate = sel.length > 0 && sel.length < boxes.length;
   }
@@ -1869,7 +2130,11 @@ function renderShares() {
   if (!box) return;
   box.innerHTML = '';
   if (!allShares.length) {
-    box.innerHTML = '<div class="mgr-empty">还没有创建任何分享链接<br>在「所有文件」中勾选文件后点击「新建分享链接」</div>';
+    const empty = document.createElement('div');
+    empty.className = 'mgr-empty share-empty';
+    empty.innerHTML = '<h2>还没有分享链接</h2><p>勾选要分享的文件，然后选择「创建分享」。</p>';
+    empty.append(mkAction('前往文件列表', 'btn-soft', () => switchView('files')));
+    box.append(empty);
     updateShareBatchUI();
     return;
   }
@@ -1888,9 +2153,11 @@ function renderShares() {
       ? `<span class="tag">${s.downloads}/${s.maxDownloads} 次</span>`
       : `<span class="tag green">已下 ${s.downloads} 次 · 不限</span>`;
     const hlTag = s.hotlink ? `<span class="tag">防盗链</span>` : '';
+    // 文件夹分享用目录图标：此前一律是文件图标，列表里分不出哪些是整目录分享
+    const fiCls = s.isDir ? 'fi dir' : 'fi';
     el.innerHTML = `
       <input type="checkbox" class="row-check share-check" data-token="${esc(s.token)}" title="选择此分享">
-      <div class="fi">${svgFile}</div>
+      <div class="${fiCls}">${s.isDir ? svgDir : svgFile}</div>
       <div class="mgr-main">
         <div class="mgr-line">
           <span class="mgr-name" title="${esc(s.name)}">${esc(s.name)}</span>
@@ -1900,14 +2167,12 @@ function renderShares() {
           <code class="share-url" title="点击复制完整链接&#10;${esc(url)}">${esc(url)}</code>
           <span class="mgr-aside">${fmtSize(s.size)} · ${fmtTime(s.createdAt)}</span>
         </div>
-        <div class="share-edit hidden"></div>
-        <div class="share-log hidden"></div>
       </div>`;
-    // 点击条目主体直接展开编辑（按钮/链接/复制/编辑面板/日志面板除外）。
-    // 注意 .share-edit 里的 <select> 与 .share-log 的文本都不在 a/button/input
-    // 选择器内，若不整体排除，点击下拉框会把刚展开的编辑面板又收起来
+    // 点击条目主体直接展开编辑（按钮/链接/复制除外）。
+    // 注意 .share-log 的文本不在 a/button/input 选择器内，若不整体排除，
+    // 点日志里的文字会把编辑面板展开
     el.querySelector('.mgr-main').addEventListener('click', (e) => {
-      if (e.target.closest('a, button, input, select, [data-copy-pw], .share-url, .share-edit, .share-log')) return;
+      if (e.target.closest('a, button, input, select, [data-copy-pw], .share-url, .share-log')) return;
       toggleShareEdit(s, el);
     });
     // URL 单行截断显示，点击复制完整链接
@@ -1936,16 +2201,40 @@ function renderShares() {
     right.appendChild(mkIconBtn(icoLog, '访问日志', '', () => toggleShareLog(s.token, s.name, el)));
     right.appendChild(mkIconBtn(icoTrash, '撤销分享', 'ico-danger', async () => {
       if (!(await askConfirm('撤销分享', '撤销该分享链接？撤销后链接立即失效。'))) return;
-      await api(BASE + '/api/share?token=' + encodeURIComponent(s.token), { method: 'DELETE' });
-      toast('已撤销'); refreshShares(); loadShares(); loadList(state.curPath);
+      // 失败要提示：此前没有 try/catch，接口报错时是一个未捕获的 rejection，
+      // 而「已撤销」照样弹出来
+      try {
+        await api(BASE + '/api/share?token=' + encodeURIComponent(s.token), { method: 'DELETE' });
+        toast('已撤销');
+      } catch (e) { toast(e.message); }
+      refreshShares(); loadShares(); loadList(state.curPath);
     }));
     el.appendChild(right);
+    // 编辑 / 日志面板与按钮组平级，是条目的直接子元素，各占条目的一整行。
+    // 此前放在 .mgr-main 里面，被挤在「勾选框 + 图标」右侧那一小列，
+    // 320px 屏幕上内容区只剩 130px，每一项都得折成两三行
+    const editPane = document.createElement('div');
+    editPane.className = 'share-edit hidden';
+    el.appendChild(editPane);
+    const logPane = document.createElement('div');
+    logPane.className = 'share-log hidden';
+    el.appendChild(logPane);
     box.appendChild(el);
   });
   updateShareBatchUI();
 }
 
 /* ---------------- 快速编辑分享（条目内展开，免删除重建） ---------------- */
+// 「下载次数」的预设档位，与创建弹窗的 #seg-count 一致；其它数值走「自定义…」
+const COUNT_PRESETS = [0, 1, 5, 20];
+// 某条分享当前已下载的次数：现取一次列表，取不到时退回页面上的旧值
+async function currentDownloads(token, fallback) {
+  try {
+    const d = await api(BASE + '/api/shares');
+    const s = d && (d.shares || []).find(x => x.token === token);
+    return s ? s.downloads : fallback;
+  } catch (e) { return fallback; }
+}
 function toggleShareEdit(s, itemEl) {
   const pane = itemEl.querySelector('.share-edit');
   if (!pane) return;
@@ -1955,6 +2244,11 @@ function toggleShareEdit(s, itemEl) {
   const p2 = (n) => String(n).padStart(2, '0');
   const d = s.expiresAt ? new Date(s.expiresAt) : null;
   const dtLocal = d ? `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T${p2(d.getHours())}:${p2(d.getMinutes())}` : '';
+  // 下载次数：预设档位之外（含创建时填的自定义值）归到「自定义…」，输入框回显真实数值
+  const countPreset = COUNT_PRESETS.includes(s.maxDownloads);
+  // 未存明文的旧记录（升级前创建 / 主密钥丢失）：密码输入框只能是空的，
+  // 这时「留空」的含义必须是「保持不变」，而不是「清除」
+  const pwKeepIfEmpty = s.hasPw && !s.password;
   pane.innerHTML = `
     <div class="edit-row"><span class="edit-label">有效期</span>
       <select class="input-sm" id="se-expire-${s.token}">
@@ -1968,8 +2262,19 @@ function toggleShareEdit(s, itemEl) {
       </select>
       <input type="datetime-local" class="input-sm${s.expiresAt ? '' : ' hidden'}" id="se-expire-custom-${s.token}" value="${dtLocal}">
     </div>
+    <div class="edit-row"><span class="edit-label">下载次数</span>
+      <select class="input-sm" id="se-count-${s.token}">
+        <option value="1">1 次</option>
+        <option value="5">5 次</option>
+        <option value="20">20 次</option>
+        <option value="0"${s.maxDownloads === 0 ? ' selected' : ''}>不限次</option>
+        <option value="custom"${countPreset ? '' : ' selected'}>自定义…</option>
+      </select>
+      <input type="number" class="input-sm num${countPreset ? ' hidden' : ''}" id="se-count-custom-${s.token}" min="0" step="1" inputmode="numeric" value="${s.maxDownloads}">
+      <span class="edit-hint">已下载 ${s.downloads} 次</span>
+    </div>
     <div class="edit-row"><span class="edit-label">访问密码</span>
-      <input type="text" class="input-sm" id="se-pw-${s.token}" value="${esc(s.password || '')}" placeholder="留空 = 清除密码保护">
+      <input type="text" class="input-sm" id="se-pw-${s.token}" value="${esc(s.password || '')}" placeholder="${pwKeepIfEmpty ? '留空 = 保持不变（旧记录未存明文）' : '留空 = 清除密码保护'}">
     </div>
     <div class="edit-row"><span class="edit-label">链接别名</span>
       <input type="text" class="input-sm" id="se-alias-${s.token}" value="${esc(s.alias || '')}" placeholder="留空 = 不用别名（中英文/数字/-/_）">
@@ -1994,6 +2299,9 @@ function toggleShareEdit(s, itemEl) {
   const sel = pane.querySelector(`#se-expire-${s.token}`);
   const custom = pane.querySelector(`#se-expire-custom-${s.token}`);
   sel.addEventListener('change', () => custom.classList.toggle('hidden', sel.value !== 'custom'));
+  const cntSel = pane.querySelector(`#se-count-${s.token}`);
+  const cntCustom = pane.querySelector(`#se-count-custom-${s.token}`);
+  cntSel.addEventListener('change', () => cntCustom.classList.toggle('hidden', cntSel.value !== 'custom'));
   pane.querySelectorAll(`#se-mode-${s.token} .seg-item`).forEach(b => b.addEventListener('click', () => {
     pane.querySelectorAll(`#se-mode-${s.token} .seg-item`).forEach(x => x.classList.remove('active'));
     b.classList.add('active');
@@ -2016,13 +2324,44 @@ function toggleShareEdit(s, itemEl) {
         return toast('别名不合法：仅限中英文、数字、中划线、下划线，1~40 字符');
       }
     }
+    // 下载次数上限：没改就不提交（null = 不修改）。上限是「累计」口径，
+    // 调到不大于已下载次数，链接保存后立即失效 —— 先跟用户确认
+    let maxDownloads = null;
+    if (cntSel) {
+      if (cntSel.value === 'custom') {
+        const raw = cntCustom.value.trim();
+        // Number('') 是 0：空输入不能被当成「不限次」悄悄提交上去
+        if (!/^\d+$/.test(raw)) return toast('下载次数需为不小于 0 的整数');
+        maxDownloads = Number(raw);
+      } else {
+        maxDownloads = Number(cntSel.value);
+      }
+      if (maxDownloads === s.maxDownloads) maxDownloads = null;
+      else if (maxDownloads > 0) {
+        // 已下载次数以服务端当前数字为准：本页的数据是打开列表时的快照，期间访客可能
+        // 已经下载过，按旧数字判断会漏掉这次确认，链接被悄悄改成立即失效
+        const done = await currentDownloads(s.token, s.downloads);
+        const hint = pane.querySelector('.edit-hint');
+        if (hint) hint.textContent = `已下载 ${done} 次`;
+        if (maxDownloads <= done) {
+          const go = await askConfirm('链接将失效', `新上限（${maxDownloads} 次）不大于已下载的 ${done} 次，保存后该链接立即失效。继续？`);
+          if (!go) return;
+        }
+      }
+    }
+    // 密码字段没动就不提交（null = 不修改）。此前每次保存都原样提交输入框的值：
+    // 对未存明文的旧记录，输入框是空的 —— 哪怕只改一下有效期，点「保存修改」
+    // 也会静默清掉这条分享的密码保护
+    const pwVal = pane.querySelector(`#se-pw-${s.token}`).value.trim();
+    const pwChanged = pwKeepIfEmpty ? pwVal !== '' : pwVal !== (s.password || '');
     try {
       const siteBox = s.isDir ? pane.querySelector(`#se-site-${s.token}`) : null;
       await api(BASE + '/api/share/update', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           token: s.token, expiresAt,
-          password: pane.querySelector(`#se-pw-${s.token}`).value.trim(),
+          maxDownloads,
+          password: pwChanged ? pwVal : null,
           mode: (modeBtn && modeBtn.dataset.mode) || 'direct',
           alias: aliasVal,
           hotlink: pane.querySelector(`#se-hl-${s.token}`).checked,
@@ -2212,7 +2551,10 @@ function setStatus(html) {
 }
 function archStr(r) { return r.goos + '/' + r.goarch + (r.goarm ? 'v' + r.goarm : ''); }
 
-async function loadVersionInfo() {
+// loadVersionInfo 拉版本信息并渲染「检查更新」页。
+// force=false 走服务端的缓存（进入视图时用），true 才强制回源（「检查更新」按钮）：
+// 服务器连不上 GitHub 时，每次切到这个页面都要空等到超时才出内容
+async function loadVersionInfo(force) {
   setStatus('正在查询 GitHub 最新版本…');
   const curBox = $('#upd-cur-notes'), newBox = $('#upd-new-notes');
   // 通用：把一个「更新内容」区块渲染到指定容器
@@ -2231,7 +2573,7 @@ async function loadVersionInfo() {
     }
   };
   let r;
-  try { r = await api(BASE + '/api/version?force=1'); } catch (e) {
+  try { r = await api(BASE + '/api/version' + (force ? '?force=1' : '')); } catch (e) {
     setStatus('加载失败：' + esc(e.message));
     if (curBox) curBox.classList.add('hidden');
     if (newBox) newBox.classList.add('hidden');
@@ -2402,7 +2744,7 @@ function waitHealthy(expected) {
     }
   }, 2000);
 }
-on('#upd-check', 'click', loadVersionInfo);
+on('#upd-check', 'click', () => loadVersionInfo(true));
 on('#ver-upload-link', 'click', () => { const up = $('#ver-upload'); if (up) up.click(); });
 on('#ver-upload', 'change', function () {
   if (this.files && this.files[0]) { uploadBin(this.files[0]); this.value = ''; }

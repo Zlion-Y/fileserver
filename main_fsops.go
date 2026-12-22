@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/zip"
+	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -173,8 +176,15 @@ type trashEntry struct {
 // moveToTrash 把 root 内的 target 移入回收站；返回回收站内条目名。
 // 条目名格式：时间戳_随机短码_原名——同秒删除同名文件（尤其并发时）
 // 也不会撞名：os.Rename 在 Linux 上会静默覆盖同目标名，旧方案两个
-// 并发删除会在 Lstat 检测窗口内双双通过，后到者覆盖先到者造成文件丢失
+// 并发删除会在 Lstat 检测窗口内双双通过，后到者覆盖先到者造成文件丢失。
+//
+// 所有「删除」入口（网页、WebDAV、MOVE 覆盖）最终都汇到这里，根目录的兜底也放在
+// 这一层：调用方各自判「目标是否根目录」时一旦漏掉某种等价写法（如大小写不敏感
+// 文件系统上换个大小写），放行到这里就是 rename(根目录, 根目录/.trash/x)
 func moveToTrash(root, target string) (string, error) {
+	if absEqual(target, root) {
+		return "", errors.New("不能把根目录移入回收站")
+	}
 	name := filepath.Base(target)
 	stamp := time.Now().Format("20060102-150405")
 	tdir := trashRoot(root)
@@ -463,8 +473,19 @@ func sanitizeName(name string) string {
 	}
 	return name
 }
+
+type listEntry struct {
+	Name  string `json:"name"`
+	IsDir bool   `json:"isDir"`
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+
+	nameKey string
+}
+
 func handleList(w http.ResponseWriter, r *http.Request, root string) {
-	rel := r.URL.Query().Get("path")
+	q := r.URL.Query()
+	rel := q.Get("path")
 	if inTrashRel(rel) {
 		writeJSON(w, 400, map[string]any{"error": "回收站内容请从回收站页面管理"})
 		return
@@ -483,85 +504,81 @@ func handleList(w http.ResponseWriter, r *http.Request, root string) {
 		writeJSON(w, 400, map[string]any{"error": "目录不存在"})
 		return
 	}
-	items, err := os.ReadDir(dir)
-	if err != nil {
-		// 静默返回空列表会让人误以为目录是空的（进而执行删除/重建等危险操作），
-		// 必须把读取失败显式抛给前端（错误串脱敏，不回传绝对路径）
-		writeJSON(w, 500, map[string]any{"error": fsErr("读取目录 "+rel, err)})
-		return
-	}
-	entries := []map[string]any{}
-	for _, it := range items {
-		// 根目录下的回收站不进入常规列表（回收站有专页）。
-		// 判定要用解析后的目录与 root 比较，而不是原始 query 参数是否为空：
-		// getRoot 会把 root 做 Abs 清理，而 safeJoin(root, "/")、"."、"//" 同样
-		// 落在根目录上，用 rel=="" 判断会让这些写法把 .trash 显示出来
-		// （仅泄露目录名，内容仍被 inTrashRel 挡住，但列表与 total/分页会被带偏）
-		if it.Name() == trashDirName && absEqual(dir, root) {
-			continue
-		}
-		// 分片上传的临时文件对列表不可见（完成前是半成品）
-		if isUploadTemp(it.Name()) {
-			continue
-		}
-		info, err := it.Info()
-		if err != nil {
-			continue
-		}
-		size := info.Size()
-		if it.IsDir() {
-			size = 0
-		}
-		entries = append(entries, map[string]any{
-			"name":  it.Name(),
-			"isDir": it.IsDir(),
-			"size":  size,
-			"mtime": info.ModTime().UnixMilli(),
-		})
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		di := entries[i]["isDir"].(bool)
-		dj := entries[j]["isDir"].(bool)
-		if di != dj {
-			return di
-		}
-		return strings.ToLower(entries[i]["name"].(string)) < strings.ToLower(entries[j]["name"].(string))
-	})
-	q := r.URL.Query()
-	// 服务端筛选：filter（all/file/dir）+ size（gt-100mb/gt-1gb/lt-1mb），
-	// 仅在带 limit 的分页请求时生效（分页必须先筛选后切片，否则前端筛选会漏数据）
-	if q.Get("limit") != "" {
-		entries = listApplyFilter(entries, q.Get("filter"), q.Get("size"))
-		entries = listApplySort(entries, q.Get("sort"))
-	} else {
-		// 兼容旧调用：仅按上面默认的「文件夹在前 + 名称升序」返回
-	}
-	total := len(entries)
-	hasMore := false
-	if ls := q.Get("limit"); ls != "" {
-		limit, err1 := strconv.Atoi(ls)
-		offset, err2 := strconv.Atoi(q.Get("offset"))
-		if err1 == nil && limit > 0 {
-			if err2 != nil || offset < 0 {
-				offset = 0
-			}
-			// 上限保护：单页最多 5000，防止 offset+limit 构造出巨型切片
-			if limit > 5000 {
-				limit = 5000
-			}
-			if offset > total {
-				offset = total
-			}
-			end := offset + limit
-			if end > total {
-				end = total
-			}
-			hasMore = end < total
-			entries = entries[offset:end]
-		} else {
+	sortMode := "name-asc"
+	var filter, sizeFilter string
+	var limit, offset int
+	// 不带 limit 的旧调用固定按名称升序，忽略筛选和排序参数。
+	if raw := q.Get("limit"); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit <= 0 {
 			writeJSON(w, 400, map[string]any{"error": "limit 参数不合法"})
 			return
 		}
+		limit = min(limit, 5000)
+		offset, err = strconv.Atoi(q.Get("offset"))
+		if err != nil || offset < 0 {
+			offset = 0
+		}
+		sortMode, filter, sizeFilter = q.Get("sort"), q.Get("filter"), q.Get("size")
+	}
+
+	f, err := os.Open(dir)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": fsErr("读取目录 "+rel, err)})
+		return
+	}
+	defer f.Close()
+
+	entries := []listEntry{}
+	atRoot := absEqual(dir, root)
+	const mb = 1024 * 1024
+	// 分批读取目录。筛选后的条目参加全局排序，再按页切片。
+	for r.Context().Err() == nil {
+		items, readErr := f.ReadDir(256)
+		if readErr != nil && readErr != io.EOF {
+			writeJSON(w, 500, map[string]any{"error": fsErr("读取目录 "+rel, readErr)})
+			return
+		}
+		for _, item := range items {
+			name, isDir := item.Name(), item.IsDir()
+			if (atRoot && name == trashDirName) || isUploadTemp(name) {
+				continue
+			}
+			if (filter == "file" && isDir) || (filter == "dir" && !isDir) {
+				continue
+			}
+			info, err := item.Info()
+			if err != nil {
+				continue
+			}
+			size := info.Size()
+			if isDir {
+				size = 0
+			} else if (sizeFilter == "gt-100mb" && size <= 100*mb) ||
+				(sizeFilter == "gt-1gb" && size <= 1024*mb) ||
+				(sizeFilter == "lt-1mb" && size >= mb) {
+				continue
+			}
+			entries = append(entries, listEntry{
+				Name: name, IsDir: isDir, Size: size, Mtime: info.ModTime().UnixMilli(),
+				nameKey: strings.ToLower(name),
+			})
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	sortListEntries(entries, sortMode)
+	total := len(entries)
+	hasMore := false
+	if limit > 0 {
+		offset = min(offset, total)
+		end := offset + min(limit, total-offset)
+		hasMore = end < total
+		entries = entries[offset:end]
 	}
 	parent := ""
 	if rel != "" {
@@ -576,77 +593,38 @@ func handleList(w http.ResponseWriter, r *http.Request, root string) {
 	})
 }
 
-// listApplySort 与前端下拉同步的排序（文件夹始终在前；sort 为空时默认按修改时间倒序）
-func listApplySort(entries []map[string]any, mode string) []map[string]any {
-	if mode == "" {
-		mode = "time-desc"
-	}
-	byName := func(i, j int) bool {
-		return strings.ToLower(entries[i]["name"].(string)) < strings.ToLower(entries[j]["name"].(string))
-	}
-	bySize := func(i, j int) bool {
-		return entries[i]["size"].(int64) < entries[j]["size"].(int64)
-	}
-	byTime := func(i, j int) bool {
-		return entries[i]["mtime"].(int64) < entries[j]["mtime"].(int64)
-	}
-	var less func(i, j int) bool
-	var asc bool
-	switch mode {
-	case "name-asc":
-		less, asc = byName, true
-	case "name-desc":
-		less, asc = byName, false
-	case "size-asc":
-		less, asc = bySize, true
-	case "size-desc":
-		less, asc = bySize, false
-	case "time-asc":
-		less, asc = byTime, true
-	default: // time-desc 及未知值
-		less, asc = byTime, false
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		di := entries[i]["isDir"].(bool)
-		dj := entries[j]["isDir"].(bool)
-		if di != dj {
-			return di
+// sortListEntries 文件夹始终在前。排序键相同时按名称升序，保证分页顺序确定。
+func sortListEntries(entries []listEntry, mode string) {
+	slices.SortFunc(entries, func(a, b listEntry) int {
+		if a.IsDir != b.IsDir {
+			if a.IsDir {
+				return -1
+			}
+			return 1
 		}
-		if asc {
-			return less(i, j)
+		var order int
+		switch mode {
+		case "name-asc":
+			order = strings.Compare(a.nameKey, b.nameKey)
+		case "name-desc":
+			order = strings.Compare(b.nameKey, a.nameKey)
+		case "size-asc":
+			order = cmp.Compare(a.Size, b.Size)
+		case "size-desc":
+			order = cmp.Compare(b.Size, a.Size)
+		case "time-asc":
+			order = cmp.Compare(a.Mtime, b.Mtime)
+		default: // 分页默认 time-desc
+			order = cmp.Compare(b.Mtime, a.Mtime)
 		}
-		return less(j, i)
+		if order != 0 {
+			return order
+		}
+		if order = strings.Compare(a.nameKey, b.nameKey); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Name, b.Name)
 	})
-	return entries
-}
-
-// listApplyFilter 与前端下拉同步的类型/大小筛选
-func listApplyFilter(entries []map[string]any, filter, size string) []map[string]any {
-	out := entries[:0:0]
-	const MB = 1024 * 1024
-	for _, e := range entries {
-		isDir := e["isDir"].(bool)
-		if filter == "file" && isDir {
-			continue
-		}
-		if filter == "dir" && !isDir {
-			continue
-		}
-		if !isDir {
-			sz := e["size"].(int64)
-			if size == "gt-100mb" && sz <= 100*MB {
-				continue
-			}
-			if size == "gt-1gb" && sz <= 1024*MB {
-				continue
-			}
-			if size == "lt-1mb" && sz >= MB {
-				continue
-			}
-		}
-		out = append(out, e)
-	}
-	return out
 }
 
 func handleMkdir(w http.ResponseWriter, r *http.Request, root string) {
@@ -692,16 +670,8 @@ func handleMkdir(w http.ResponseWriter, r *http.Request, root string) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// decodeStrict 严格 JSON 解码：语法错误或含未知字段都报错。
-// 避免手写 API 时字段名拼错被静默忽略（如把 expireSeconds 写成
-// expireHours，过期时间丢失、链接静默变成永久有效）。
-//
-// 解析细节只记服务端日志；对外统一返回固定文案——原始解析错误
-// （json: cannot unmarshal ... 等）会向客户端暴露后端语言与内部
-// 结构体定义，属于信息泄露。
-//
-// 请求体套 MaxBytesReader 封顶 1 MiB：/api/login 在认证前就可达，
-// 不限的话客户端可流式灌入超大 JSON 把内存吃爆。
+// handleUpload 普通上传：流式解析 multipart，逐 part 以排他方式落盘（同名自动加后缀）。
+// 文件夹上传复用同一条路径：目标子目录不存在时自动创建。
 func handleUpload(w http.ResponseWriter, r *http.Request, root string) {
 	relParam := r.URL.Query().Get("path")
 	if inTrashRel(relParam) {
@@ -812,9 +782,33 @@ type uploadSession struct {
 	Name       string
 	Size       int64
 	Received   int64
-	Created    time.Time
 	LastActive time.Time
+	closed     bool
 	mu         sync.Mutex // 串行化「校验偏移→追加→推进 Received」，并发/重试分片不会交错写入
+}
+
+// lockUploadSession 返回仍有效且已加锁的会话，由调用方解锁。
+func lockUploadSession(id string) *uploadSession {
+	upSessMu.Lock()
+	sess := upSessMap[id]
+	upSessMu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		return nil
+	}
+	return sess
+}
+
+// 调用方持有 sess.mu。让已经从表里拿到该会话的请求也看到终态。
+func closeUploadSession(sess *uploadSession) {
+	sess.closed = true
+	upSessMu.Lock()
+	delete(upSessMap, sess.ID)
+	upSessMu.Unlock()
 }
 
 func isUploadTemp(name string) bool {
@@ -882,22 +876,25 @@ func handleUploadInit(w http.ResponseWriter, r *http.Request, root string) {
 	}
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		writeJSON(w, 500, map[string]any{"error": "系统随机源不可用，请稍后重试"})
 		return
 	}
 	id := hex.EncodeToString(buf)
 	part := filepath.Join(dir, uploadTempPrefix+id+uploadTempSuffix)
-	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// 权限与普通上传（saveStreamExcl 的 0644，受 umask 约束）保持一致：分片文件
+	// complete 时是原样 rename 成正式文件的，这里给 0600 的话，同一份内容走分片
+	// 路径传上来就是 0600 —— 同机的其它账号、nginx、samba 都读不了，而走普通
+	// 上传的却是 0644。半成品本身对列表/分享/打包不可见，不需要靠文件权限来藏
+	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": fsErr("创建分片文件", err)})
 		return
 	}
 	_ = f.Close()
-	now := time.Now()
 	// DirRel 由 init 时的绝对路径反推：后续追加用它复查目录是否已被移入回收站
 	dirRel := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(dir, root), string(filepath.Separator)))
 	sess := &uploadSession{ID: id, Dir: dir, DirRel: dirRel, Name: name,
-		Size: body.Size, Created: now, LastActive: now}
+		Size: body.Size, LastActive: time.Now()}
 	upSessMu.Lock()
 	upSessMap[id] = sess
 	upSessMu.Unlock()
@@ -908,16 +905,13 @@ func handleUploadInit(w http.ResponseWriter, r *http.Request, root string) {
 func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	offset, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
-	upSessMu.Lock()
-	sess := upSessMap[id]
-	upSessMu.Unlock()
+	sess := lockUploadSession(id)
 	if sess == nil {
 		writeJSON(w, 404, map[string]any{"error": "上传会话不存在（可能服务已重启），请重新初始化", "code": "NO_SESSION"})
 		return
 	}
 	// 「校验偏移 → 追加 → 推进 Received」必须在会话锁内一次完成：
 	// 全局锁只护 map，两个重试分片同时越过偏移检查会交错追加，文件即损坏
-	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	// 上传中途目录被删除/移入回收站：追加必须终止，否则文件会写进回收站副本
 	if inTrashRel(sess.DirRel) {
@@ -931,7 +925,7 @@ func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	// 单片上限取「64MB」与「距总上限的剩余量+1」的较小者；
 	// 只用总上限做 LimitReader 时，大配额下单片可绕过 64MB 约束
-	var limit int64 = uploadChunkMax + 1
+	limit := min(uploadChunkMax, sess.Size-sess.Received) + 1
 	if flagMaxMB > 0 {
 		if rem := flagMaxMB*1024*1024 - sess.Received + 1; rem < limit {
 			limit = rem
@@ -940,7 +934,8 @@ func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	part := filepath.Join(sess.Dir, uploadTempPrefix+sess.ID+uploadTempSuffix)
 	f, err := os.OpenFile(part, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		// 原始错误串带服务器绝对路径，只进日志（与其它文件操作同一口径）
+		writeJSON(w, 500, map[string]any{"error": fsErr("打开分片文件", err)})
 		return
 	}
 	// 手动区分「读错误」（客户端断连）与「写错误」（磁盘满等）：
@@ -980,9 +975,7 @@ func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	// 文件大小从此错位，必须整体作废（删文件+删会话），绝不能带病续传
 	fail := func(code int, msg string) {
 		_ = os.Remove(part)
-		upSessMu.Lock()
-		delete(upSessMap, id)
-		upSessMu.Unlock()
+		closeUploadSession(sess)
 		writeJSON(w, code, map[string]any{"error": msg, "code": "ABORTED"})
 	}
 	if closeErr != nil {
@@ -990,8 +983,22 @@ func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 		fail(500, "分片写入失败")
 		return
 	}
+	if n > uploadChunkMax {
+		fail(http.StatusRequestEntityTooLarge, "单片超过 64MB 上限")
+		return
+	}
+	if flagMaxMB > 0 && n > flagMaxMB*1024*1024-sess.Received {
+		fail(http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("文件超过 %dMB 限制", flagMaxMB))
+		return
+	}
+	if n > sess.Size-sess.Received {
+		fail(http.StatusRequestEntityTooLarge, "累计字节超过声明的文件大小")
+		return
+	}
+	sess.Received += n
+	sess.LastActive = time.Now()
 	if writeErr != nil {
-		sess.Received += n
 		log.Printf("[上传] 分片写入中断（%s @ %d）: %v", sess.Name, sess.Received, writeErr)
 		writeJSON(w, http.StatusInsufficientStorage, map[string]any{
 			"error": "写入失败（磁盘满或权限问题），已保留已传进度", "received": sess.Received})
@@ -999,51 +1006,25 @@ func handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 	}
 	if readErr != nil {
 		// 客户端断连：保留分片与会话，进度照常累计，重连后从 Received 续传
-		sess.Received += n
-		sess.LastActive = time.Now()
 		writeJSON(w, http.StatusRequestTimeout, map[string]any{
 			"error": "连接中断，已保留上传进度", "received": sess.Received})
 		return
 	}
-	if n == uploadChunkMax+1 {
-		fail(http.StatusRequestEntityTooLarge, "单片超过 64MB 上限")
-		return
-	}
-	if flagMaxMB > 0 && sess.Received+n > flagMaxMB*1024*1024 {
-		fail(http.StatusRequestEntityTooLarge,
-			fmt.Sprintf("文件超过 %dMB 限制", flagMaxMB))
-		return
-	}
-	// 累计字节还要受本次会话声明的 sess.Size 约束。此前只限「单片 64MB」，
-	// 而 MAX_UPLOAD_MB 默认为 0（不限），于是 init 声明 size=1 之后可以不断
-	// 追加片段：complete 永远因长度不符失败，.fup-*.part 却一直涨到 24h GC 为止，
-	// 结果是磁盘被写满而客户端没有任何终态错误
-	if sess.Size > 0 && sess.Received+n > sess.Size {
-		fail(http.StatusRequestEntityTooLarge, "累计字节超过声明的文件大小")
-		return
-	}
-	sess.Received += n
-	sess.LastActive = time.Now()
 	writeJSON(w, 200, map[string]any{"ok": true, "received": sess.Received})
 }
 
 // handleUploadComplete POST /api/upload/complete?id= → 校验长度后原子改名为最终文件
 func handleUploadComplete(w http.ResponseWriter, r *http.Request, root string) {
 	id := r.URL.Query().Get("id")
-	upSessMu.Lock()
-	sess := upSessMap[id]
-	upSessMu.Unlock()
+	sess := lockUploadSession(id)
 	if sess == nil {
 		writeJSON(w, 404, map[string]any{"error": "上传会话不存在"})
 		return
 	}
 	// 与分片追加互斥：最后一个分片还在写时不允许改名
-	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	if inTrashRel(sess.DirRel) {
-		upSessMu.Lock()
-		delete(upSessMap, id)
-		upSessMu.Unlock()
+		closeUploadSession(sess)
 		_ = os.Remove(filepath.Join(sess.Dir, uploadTempPrefix+sess.ID+uploadTempSuffix))
 		writeJSON(w, 404, map[string]any{"error": "目标目录已被删除或移动", "code": "NO_DIR"})
 		return
@@ -1062,9 +1043,7 @@ func handleUploadComplete(w http.ResponseWriter, r *http.Request, root string) {
 		return
 	}
 	if flagMaxMB > 0 && st.Size() > flagMaxMB*1024*1024 {
-		upSessMu.Lock()
-		delete(upSessMap, id)
-		upSessMu.Unlock()
+		closeUploadSession(sess)
 		_ = os.Remove(part)
 		writeJSON(w, http.StatusRequestEntityTooLarge,
 			map[string]any{"error": fmt.Sprintf("文件超过 %dMB 限制", flagMaxMB)})
@@ -1085,9 +1064,7 @@ func handleUploadComplete(w http.ResponseWriter, r *http.Request, root string) {
 		writeJSON(w, 500, map[string]any{"error": fsErr("分片改名", err)})
 		return
 	}
-	upSessMu.Lock()
-	delete(upSessMap, id)
-	upSessMu.Unlock()
+	closeUploadSession(sess)
 	writeJSON(w, 200, map[string]any{"ok": true, "files": []map[string]any{
 		{"name": filepath.Base(final), "path": final, "size": st.Size()},
 	}})
@@ -1162,16 +1139,13 @@ func reserveName(target string, isDir bool) error {
 // handleUploadStatus GET /api/upload/status?id= → {received,size}（页面刷新后续传）
 func handleUploadStatus(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
-	upSessMu.Lock()
-	sess := upSessMap[id]
-	upSessMu.Unlock()
+	sess := lockUploadSession(id)
 	if sess == nil {
 		writeJSON(w, 404, map[string]any{"error": "上传会话不存在", "code": "NO_SESSION"})
 		return
 	}
 	// Received 由分片追加在 sess.mu 内改写，这里必须持同一把锁读快照，
 	// 否则与并发分片写入构成数据竞争（go test -race 可复现）
-	sess.mu.Lock()
 	recv, size := sess.Received, sess.Size
 	sess.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "received": recv, "size": size})
@@ -1180,12 +1154,9 @@ func handleUploadStatus(w http.ResponseWriter, r *http.Request) {
 // handleUploadAbort DELETE /api/upload/chunk?id= —— 放弃上传并删除分片
 func handleUploadAbort(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
-	upSessMu.Lock()
-	sess := upSessMap[id]
-	delete(upSessMap, id)
-	upSessMu.Unlock()
+	sess := lockUploadSession(id)
 	if sess != nil {
-		sess.mu.Lock() // 与追加互斥，避免删掉正在写入的分片
+		closeUploadSession(sess)
 		_ = os.Remove(filepath.Join(sess.Dir, uploadTempPrefix+sess.ID+uploadTempSuffix))
 		sess.mu.Unlock()
 	}
@@ -1197,17 +1168,19 @@ func handleUploadAbort(w http.ResponseWriter, r *http.Request) {
 func gcUploadSessions() {
 	cutoff := time.Now().Add(-uploadTempTTL)
 	upSessMu.Lock()
-	var stale []*uploadSession
-	for id, s := range upSessMap {
-		if s.LastActive.Before(cutoff) {
-			stale = append(stale, s)
-			delete(upSessMap, id)
-		}
+	sessions := make([]*uploadSession, 0, len(upSessMap))
+	for _, s := range upSessMap {
+		sessions = append(sessions, s)
 	}
 	upSessMu.Unlock()
-	for _, s := range stale {
-		s.mu.Lock()
-		_ = os.Remove(filepath.Join(s.Dir, uploadTempPrefix+s.ID+uploadTempSuffix))
+	for _, s := range sessions {
+		if !s.mu.TryLock() {
+			continue // 正在上传，下一轮再检查
+		}
+		if !s.closed && s.LastActive.Before(cutoff) {
+			closeUploadSession(s)
+			_ = os.Remove(filepath.Join(s.Dir, uploadTempPrefix+s.ID+uploadTempSuffix))
+		}
 		s.mu.Unlock()
 	}
 }
@@ -1301,28 +1274,40 @@ func saveStreamExcl(dir, name string, src io.Reader, maxBytes int64) (int64, str
 //
 // 分享文件夹 / 多选打包下载共用：边压缩边传输，磁盘上不产生中间 zip 文件。
 
+// errZipWrite 响应流（zip.Writer 的底层 writer）写入失败：通常是客户端已断开。
+// 此时后面的条目再写也只会一路失败，必须整体收手，而不是把它们逐个记成「打包失败」
+var errZipWrite = errors.New("写入压缩流失败")
+
 // zipAdd 把 abs（文件或目录）以 name 加入 zip 流；目录递归打入全部子项。
-// root 非空时，根目录下的回收站（.trash）绝不打入——已删除的文件不能借打包外泄
-func zipAdd(zw *zip.Writer, root, abs, name string) error {
+// root 非空时，根目录下的回收站（.trash）绝不打入——已删除的文件不能借打包外泄。
+//
+// 返回「读取失败而被跳过」的后代（zip 内路径，含 name 前缀），调用方写进说明条目。
+// 单个子项失败不连累同级其余条目：旧实现遇到任何错误都直接 return，一个读不了的
+// 子目录会让排在它后面的兄弟文件无声消失，说明里也只写到顶层目录名
+func zipAdd(ctx context.Context, zw *zip.Writer, root, realRoot, abs, name string) (skipped []string, err error) {
+	if ctx.Err() != nil {
+		return nil, errZipWrite
+	}
 	info, err := os.Lstat(abs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// 符号链接绝不入包：os.Open 会跟随链接，把 root 外文件内容
 	// 打进公开分享的 zip（本地攻击者预放链接即可借道外泄任意文件）。
 	// 指向目录的链接同样在此拦截（Lstat 的 symlink 不算 IsDir）
 	if info.Mode()&os.ModeSymlink != 0 {
 		log.Printf("[打包] 跳过符号链接 %s", abs)
-		return nil
+		return nil, nil
 	}
 	// 双保险：即便链接在打包窗口期被替换，解析后的真实路径越界也要拦
 	if root != "" {
-		rootReal, rerr := filepath.EvalSymlinks(root)
-		real, aerr := filepath.EvalSymlinks(abs)
-		// 条目解析失败（悬空/环）交给后续 os.Open 自然报错；解析成功就必须在根内
-		if rerr == nil && aerr == nil && !pathWithin(rootReal, real) {
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return nil, err
+		}
+		if !pathWithin(realRoot, real) {
 			log.Printf("[打包] 跳过越界条目 %s", abs)
-			return nil
+			return nil, nil
 		}
 	}
 	if info.IsDir() {
@@ -1330,78 +1315,141 @@ func zipAdd(zw *zip.Writer, root, abs, name string) error {
 		h.SetMode(info.Mode())
 		h.Modified = info.ModTime()
 		if _, err := zw.CreateHeader(h); err != nil {
-			return err
+			return nil, fmt.Errorf("%w: %v", errZipWrite, err)
 		}
 		items, err := os.ReadDir(abs)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		atRoot := root != "" && absEqual(abs, root)
 		for _, it := range items {
 			// 根级回收站排除：分享/打包根目录时不能把回收站内容（可能含
 			// 用户已删除的敏感文件）混进 zip；子目录内用户自建的 .trash 不受影响
-			if root != "" && abs == root && it.Name() == trashDirName {
+			if atRoot && reservedName(it.Name()) {
 				continue
 			}
 			// 分片上传的半成品同样不得借打包外泄
 			if isUploadTemp(it.Name()) {
 				continue
 			}
-			if err := zipAdd(zw, root, filepath.Join(abs, it.Name()), name+"/"+it.Name()); err != nil {
-				return err
+			childName := name + "/" + it.Name()
+			sub, err := zipAdd(ctx, zw, root, realRoot, filepath.Join(abs, it.Name()), childName)
+			switch {
+			case err == nil:
+				skipped = append(skipped, sub...)
+			case errors.Is(err, errZipWrite):
+				return skipped, err // 响应流已断：继续遍历只是白烧 IO
+			default:
+				log.Printf("[打包] 跳过 %s: %v", filepath.Join(abs, it.Name()), err)
+				skipped = append(skipped, childName)
 			}
 		}
-		return nil
+		return skipped, nil
 	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("不是普通文件")
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
 	h := &zip.FileHeader{Name: name, Method: zip.Deflate}
+	// 常见的已压缩格式直接存储，降低打包视频和归档时的 CPU 占用。
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".7z", ".aac", ".avif", ".bz2", ".flac", ".gif", ".gz", ".heic", ".jpeg", ".jpg",
+		".m4a", ".m4v", ".mkv", ".mp3", ".mp4", ".ogg", ".opus", ".png", ".rar", ".tgz",
+		".webm", ".webp", ".xz", ".zip", ".zst":
+		h.Method = zip.Store
+	}
 	h.SetMode(info.Mode())
 	h.Modified = info.ModTime()
 	w, err := zw.CreateHeader(h)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("%w: %v", errZipWrite, err)
 	}
-	f, err := os.Open(abs)
-	if err != nil {
-		return err
+	// 读写错误不包装成 errZipWrite：可能只是这一个源文件读不了，交给下一个条目的
+	// CreateHeader 去判定响应流是否真的断了
+	_, err = io.Copy(w, zipSourceReader{ctx, f})
+	if ctx.Err() != nil {
+		return nil, errZipWrite
 	}
-	defer f.Close()
-	_, err = io.Copy(w, f)
-	return err
+	return nil, err
+}
+
+type zipSourceReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r zipSourceReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+// writeZipFailureNote 在包里补一个「_打包失败.txt」说明哪些条目没能打进去。
+// 没有失败项时不写。头已经发出（200），这是唯一能把残缺情况告诉接收方的通道
+func writeZipFailureNote(zw *zip.Writer, head string, skipped []string) {
+	if len(skipped) == 0 {
+		return
+	}
+	if f, err := zw.Create("_打包失败.txt"); err == nil {
+		fmt.Fprintf(f, "%s\n%s\n", head, strings.Join(skipped, "\n"))
+	}
 }
 
 // serveZipStream 把多个 abs 路径打包成 zip 流式写出（zipName 不含 .zip 后缀）
 // 所有路径必须已通过 safeJoin/realPathInside 校验
 func serveZipStream(w http.ResponseWriter, r *http.Request, root string, paths []string, zipName string) {
-	// 先统一校验存在性：流开始后无法再改状态码
-	for _, p := range paths {
-		if _, err := os.Lstat(p); err != nil {
-			writeJSON(w, 404, map[string]any{"error": "文件不存在: " + filepath.Base(p)})
-			return
-		}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": fsErr("读取文件根目录", err)})
+		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", contentDisposition("attachment", zipName)+".zip")
+	w.Header().Set("Content-Disposition", contentDisposition("attachment", zipName+".zip"))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(200)
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 	var skipped []string
+	usedNames := make(map[string]int, len(paths))
 	for _, p := range paths {
 		if r.Context().Err() != nil {
 			return // 客户端已断开，继续遍历只是白烧 IO
 		}
-		if err := zipAdd(zw, root, p, filepath.Base(p)); err != nil {
+		name := filepath.Base(p)
+		key := strings.ToLower(name)
+		if next := usedNames[key]; next > 0 {
+			ext := filepath.Ext(name)
+			stem := strings.TrimSuffix(name, ext)
+			for ; ; next++ {
+				name = fmt.Sprintf("%s(%d)%s", stem, next, ext)
+				if usedNames[strings.ToLower(name)] == 0 {
+					usedNames[key] = next + 1
+					break
+				}
+			}
+		}
+		usedNames[strings.ToLower(name)] = 1
+		sub, err := zipAdd(r.Context(), zw, root, realRoot, p, name)
+		if err != nil {
+			if errors.Is(err, errZipWrite) {
+				return
+			}
 			// 记下并继续，最后补一个说明条目。此前是「出错就 return」：
 			// defer zw.Close() 照样写出完整的中央目录，浏览器拿到的是一个
 			// 结构正常的 zip，少掉的文件夹无声消失，前端还报「已开始下载」
 			log.Printf("[打包] 跳过 %s: %v", p, err)
-			skipped = append(skipped, filepath.Base(p))
+			skipped = append(skipped, name)
+			continue
 		}
+		skipped = append(skipped, sub...)
 	}
 	if len(skipped) > 0 {
-		if f, err := zw.Create("_打包失败.txt"); err == nil {
-			fmt.Fprintf(f, "以下 %d 项未能打包（被删除、改名、占用或读取失败）：\n%s\n",
-				len(skipped), strings.Join(skipped, "\n"))
-		}
+		writeZipFailureNote(zw, fmt.Sprintf("以下 %d 项未能打包（被删除、改名、占用或读取失败）：", len(skipped)), skipped)
 	}
 }
 
@@ -1415,7 +1463,9 @@ func handleDelete(w http.ResponseWriter, r *http.Request, root string) {
 		writeJSON(w, 400, map[string]any{"error": "非法路径"})
 		return
 	}
-	if target == root {
+	// 根目录判定用 absEqual：大小写不敏感文件系统上 path 里换个大小写拼出来的
+	// 根目录与 root 字符串不等，== 会放行到 moveToTrash（那里还有一道兜底）
+	if absEqual(target, root) {
 		writeJSON(w, 400, map[string]any{"error": "不能删除根目录"})
 		return
 	}
@@ -1437,7 +1487,7 @@ func handleDelete(w http.ResponseWriter, r *http.Request, root string) {
 }
 
 // handleZipDownload 多选打包：POST {paths:["a/b.txt","dir"]} → 流式 zip
-func handleZipDownload(w http.ResponseWriter, r *http.Request, root string) {
+func handleZipDownload(w http.ResponseWriter, r *http.Request, root string, prepare bool) {
 	var body struct {
 		Paths []string `json:"paths"`
 	}
@@ -1468,13 +1518,83 @@ func handleZipDownload(w http.ResponseWriter, r *http.Request, root string) {
 			writeJSON(w, 400, map[string]any{"error": "非法路径"})
 			return
 		}
+		if _, err := os.Lstat(p); err != nil {
+			writeJSON(w, 404, map[string]any{"error": "文件不存在: " + filepath.Base(p)})
+			return
+		}
 		abs = append(abs, p)
 	}
 	name := "files"
 	if len(abs) == 1 {
 		name = filepath.Base(abs[0])
 	}
+	if prepare {
+		prepareZipDownload(w, zipDownload{root: root, paths: abs, name: name})
+		return
+	}
 	serveZipStream(w, r, root, abs, name)
+}
+
+// 浏览器先提交选中项，再用一次性编号发起原生下载。两步均经过管理端认证。
+type zipDownload struct {
+	root, name string
+	paths      []string
+	expires    time.Time
+}
+
+var (
+	zipDownloadsMu sync.Mutex
+	zipDownloads   = make(map[string]zipDownload)
+)
+
+func prepareZipDownload(w http.ResponseWriter, download zipDownload) {
+	var tokenBytes [16]byte
+	if _, err := rand.Read(tokenBytes[:]); err != nil {
+		writeJSON(w, 500, map[string]any{"error": "无法准备下载，请稍后重试"})
+		return
+	}
+	token := hex.EncodeToString(tokenBytes[:])
+	now := time.Now()
+	download.expires = now.Add(time.Minute)
+	zipDownloadsMu.Lock()
+	for id, pending := range zipDownloads {
+		if !pending.expires.After(now) {
+			delete(zipDownloads, id)
+		}
+	}
+	if len(zipDownloads) >= 64 {
+		zipDownloadsMu.Unlock()
+		writeJSON(w, 503, map[string]any{"error": "待开始的下载过多，请稍后重试"})
+		return
+	}
+	zipDownloads[token] = download
+	zipDownloadsMu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]string{"ticket": token})
+}
+
+func handlePreparedZipDownload(w http.ResponseWriter, r *http.Request, root string) {
+	token := r.URL.Query().Get("ticket")
+	zipDownloadsMu.Lock()
+	download, ok := zipDownloads[token]
+	delete(zipDownloads, token)
+	zipDownloadsMu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	if !ok || !download.expires.After(time.Now()) || !absEqual(download.root, root) {
+		writeJSON(w, 404, map[string]any{"error": "下载已失效，请重新打包"})
+		return
+	}
+	for _, p := range download.paths {
+		if !realPathInside(root, p) {
+			writeJSON(w, 400, map[string]any{"error": "非法路径"})
+			return
+		}
+		if _, err := os.Lstat(p); err != nil {
+			writeJSON(w, 404, map[string]any{"error": "文件不存在: " + filepath.Base(p)})
+			return
+		}
+	}
+	serveZipStream(w, r, root, download.paths, download.name)
 }
 
 // handleTrashRestore 恢复：POST {name:"回收站内条目名"}
@@ -1520,7 +1640,8 @@ func handleTrashPurge(w http.ResponseWriter, r *http.Request, root string, clear
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// handleLogin 登录页提交：验证账号密码（复用防爆破），签发 Cookie 会话
+// handleMove 移动 / 重命名：POST {from,to}（均为根内相对路径）。目标父目录必须已存在，
+// 成功后同步修正引用旧路径的分享记录（见 moveShareSync）
 func handleMove(w http.ResponseWriter, r *http.Request, root string) {
 	var body struct {
 		From string `json:"from"`
@@ -1644,19 +1765,33 @@ func handleSearch(w http.ResponseWriter, r *http.Request, root string) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	results := []map[string]any{}
+	type searchResult struct {
+		Path  string `json:"path"`
+		Name  string `json:"name"`
+		IsDir bool   `json:"isDir"`
+		Size  int64  `json:"size"`
+		Mtime int64  `json:"mtime"`
+	}
+	results := []searchResult{}
+	ctx := r.Context()
 	scanTruncated := false
 	if q != "" {
 		scanned := 0
 		var walk func(dir, rel string) bool // false = 提前终止
 		walk = func(dir, rel string) bool {
+			if ctx.Err() != nil {
+				return false
+			}
 			items, err := os.ReadDir(dir)
 			if err != nil {
 				return true
 			}
 			for _, it := range items {
+				if ctx.Err() != nil {
+					return false
+				}
 				name := it.Name()
-				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") || isUploadTemp(name) {
+				if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") {
 					continue
 				}
 				scanned++
@@ -1666,25 +1801,26 @@ func handleSearch(w http.ResponseWriter, r *http.Request, root string) {
 					scanTruncated = true
 					return false
 				}
+				matches, isDir := strings.Contains(strings.ToLower(name), q), it.IsDir()
+				if !matches && !isDir {
+					continue
+				}
 				childRel := name
 				if rel != "" {
 					childRel = rel + "/" + name
 				}
-				if strings.Contains(strings.ToLower(name), q) {
-					var size, mtime int64
-					if info, e1 := it.Info(); e1 == nil {
-						size = info.Size()
-						mtime = info.ModTime().UnixMilli()
+				if matches {
+					entry := searchResult{Path: childRel, Name: name, IsDir: isDir}
+					if info, err := it.Info(); err == nil {
+						entry.Size = info.Size()
+						entry.Mtime = info.ModTime().UnixMilli()
 					}
-					results = append(results, map[string]any{
-						"path": childRel, "name": name, "isDir": it.IsDir(),
-						"size": size, "mtime": mtime,
-					})
+					results = append(results, entry)
 					if len(results) >= limit {
 						return false
 					}
 				}
-				if it.IsDir() && !walk(filepath.Join(dir, name), childRel) {
+				if isDir && !walk(filepath.Join(dir, name), childRel) {
 					return false
 				}
 			}
@@ -1692,13 +1828,8 @@ func handleSearch(w http.ResponseWriter, r *http.Request, root string) {
 		}
 		walk(root, "")
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	writeJSON(w, 200, map[string]any{"results": results, "truncated": len(results) >= limit || scanTruncated})
 }
-
-// ---------------- WebDAV（Class 1 最小子集） ----------------
-//
-// 面向 Salt Player / foobar2000 / N_player 等音乐播放器与常规 WebDAV 客户端：
-// OPTIONS / PROPFIND / GET / HEAD / PUT / MKCOL / DELETE / MOVE / PROPPATCH。
-// 不实现 LOCK/UNLOCK（Class 2），Windows 资源管理器「映射网络驱动器」需要锁，不受支持。
-// 鉴权：Basic（用户名/密码同管理端）或登录会话 Cookie；未启用认证时开放访问。
-// 根路径即文件根目录：/dav/ = 根，/dav/音乐/a.mp3 = 根内相对路径。

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -41,7 +42,7 @@ var (
 
 // 注意：必须是 var 而非 const，否则 -ldflags "-X main.version=..." 注入不会生效
 var (
-	version   = "1.9.0"
+	version   = "1.10.0"
 	commit    = "unknown" // 构建时由 -ldflags 注入
 	buildTime = "unknown"
 	// changelogB64 当前版本更新日志（base64）。CI 构建时把上一 tag 到本 tag 的
@@ -50,10 +51,10 @@ var (
 	changelogB64 = ""
 )
 
-// builtinChangelog 解码构建时注入的更新日志；空串表示未注入（本地构建/容器）
 const (
 	updateRepo     = "Zlion-Y/fileserver"
 	updateCacheTTL = 10 * 60 * 1000 // 检查结果缓存 10 分钟
+	updateFailTTL  = 60 * 1000      // 检查失败（GitHub 不可达等）的缓存：短，避免每次调用都空等一个超时
 	updateTimeout  = 6 * time.Second
 
 	// uploadSlackBytes 上传请求整体 body 相对「单文件上限」的余量：
@@ -63,6 +64,7 @@ const (
 
 var (
 	updCache     ghRelease
+	updErr       string // 最近一次检查失败的原因；成功后清空
 	updCheckedAt int64
 	updMu        sync.Mutex
 
@@ -70,10 +72,18 @@ var (
 	notesMu    sync.Mutex
 )
 
-// verNums 把 "v1.2.3" 解析成 [1,2,3]（无法解析的段按 0 处理）
 var (
 	// 唯一的 HTTP 服务实例：自更新重启前需要它能被主动 Shutdown
 	httpSrv *http.Server
+
+	// shutdownStarted 记录「关闭已被主动发起」（收到退出信号，或自更新在 exec 前自行关闭）；
+	// mainRelease 由发起方在收尾工作做完后关闭，放行 main。
+	// Shutdown 一关掉监听 ListenAndServe 就返回，main 必须等发起方收尾：此前 main 紧跟着
+	// 返回，进程立刻退出——「等在途请求最多 10 秒」「再按一次立即退出」全都形同虚设，
+	// 在途下载/上传一律被硬切；自更新路径上 main 还会和 syscall.Exec 抢跑
+	shutdownStarted atomic.Bool
+	mainRelease     = make(chan struct{})
+	releaseMainOnce sync.Once
 
 	updStatusMu sync.Mutex
 	updStatus   = "idle"
@@ -97,7 +107,8 @@ const (
 	nsShare = "fs-pw:"
 )
 
-// pbkdf2Key 标准 PBKDF2(HMAC-SHA256) 实现
+// ---------------- 分享密码加密存储的主密钥 ----------------
+
 var (
 	masterKeyOnce sync.Once
 	masterKeyVal  []byte
@@ -215,7 +226,6 @@ const (
 	geoIntervalVisitor = 300 * time.Millisecond // 访客：≤3.3 req/s（限 4）
 )
 
-// throttleGeo 全局节流：为本次上游调用排定不早于 geoNextStart 的发起时刻并等待
 var (
 	sharePwMu    sync.Mutex
 	sharePwFails = map[string]*sharePwFail{} // key: token|ip
@@ -345,44 +355,83 @@ func main() {
 	}
 	// 优雅关闭：在途下载/tidy 被硬切会丢状态；先停接新请求，
 	// 给在途请求最多 10 秒收尾，并刷掉未落盘的分享日志。
-	// 信号要循环取：旧实现只读一个信号，Shutdown 卡在慢请求上时
-	// 第二次 Ctrl-C 完全无效，只能 kill -9（等于前面想要的优雅关闭全废）
+	// 等待期间再收到一次信号则立即退出（见 gracefulShutdown）。
+	// 光在协程里等没有用：Shutdown 一关监听 ListenAndServe 就返回，main 必须在
+	// 下面等 mainRelease —— 旧实现的等待全在协程里，main 早就返回把进程带走了
 	go func() {
 		sig := make(chan os.Signal, 2)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		for s := range sig {
-			log.Printf("[退出] 收到 %s，正在等待在途请求结束…（再按一次立即退出）", s)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			done := make(chan struct{})
-			go func() {
-				_ = httpSrv.Shutdown(ctx)
-				close(done)
-			}()
-			select {
-			case <-done:
-				cancel()
-				return
-			case <-time.After(10 * time.Second):
-				cancel()
-				log.Println("[退出] 在途请求未在 10 秒内结束，强制退出")
-				flushSharesOnExit()
-				os.Exit(1)
-			}
+		s := <-sig
+		log.Printf("[退出] 收到 %s，正在等待在途请求结束…（再按一次立即退出）", s)
+		shutdownStarted.Store(true)
+		switch gracefulShutdown(sig, httpSrv, 10*time.Second) {
+		case shutdownTimeout:
+			log.Println("[退出] 在途请求未在 10 秒内结束，强制退出")
+			flushSharesOnExit()
+			os.Exit(1)
+		case shutdownAgain:
+			log.Println("[退出] 收到第二次信号，立即退出")
+			flushSharesOnExit()
+			os.Exit(1)
 		}
+		releaseMain()
 	}()
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+	// 关闭是被主动发起的：等发起方收尾（在途请求结束 / 自更新替换进程映像）再退出
+	if shutdownStarted.Load() {
+		<-mainRelease
+	}
 	flushSharesOnExit()
+}
+
+// shutdownReason gracefulShutdown 的返回值：在途请求全部结束 / 超过宽限期仍未结束 / 等待期间再次收到信号
+type shutdownReason int
+
+const (
+	shutdownDrained shutdownReason = iota
+	shutdownTimeout
+	shutdownAgain
+)
+
+// gracefulShutdown 处理一次退出信号：停监听，等在途请求结束，最长等 grace。
+// 等待期间再收到信号立即返回 shutdownAgain（旧实现的 select 不监听信号通道，
+// 日志里的「再按一次立即退出」实际不会发生，第二个信号石沉大海）
+func gracefulShutdown(sig <-chan os.Signal, srv *http.Server, grace time.Duration) shutdownReason {
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Shutdown(ctx)
+		close(done)
+	}()
+	select {
+	case <-sig:
+		return shutdownAgain
+	case <-done:
+		// Shutdown 在全部连接空闲时正常返回，宽限期到了则带着 ctx 的超时返回
+		if ctx.Err() != nil {
+			return shutdownTimeout
+		}
+		return shutdownDrained
+	}
 }
 
 // shutdownServer 供自更新在 exec 前自行收尾：syscall.Exec 直接替换进程映像，
 // 上面的信号协程与 deferred flushSharesOnExit 都不会跑到
 func shutdownServer(ctx context.Context) {
+	shutdownStarted.Store(true)
 	if httpSrv == nil {
 		return
 	}
 	_ = httpSrv.Shutdown(ctx)
+}
+
+// releaseMain 收尾做完，放行 main。只在「没能替换进程映像」的路径上有意义：
+// exec 成功后进程已经是新程序，等在 mainRelease 上的旧 main 随旧映像一起消失
+func releaseMain() {
+	releaseMainOnce.Do(func() { close(mainRelease) })
 }
 
 // 默认数据目录：可执行文件同级目录下的 data/。

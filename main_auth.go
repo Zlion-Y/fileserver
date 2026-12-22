@@ -23,6 +23,14 @@ import (
 	"time"
 )
 
+/* ---------------- 口令哈希：PBKDF2-HMAC-SHA256 ---------------- */
+//
+// SHA-256 单次哈希太快，shares.json / config.json 一旦泄露（备份、Docker volume、
+// 误暴露的目录）可被高速字典爆破。改用 PBKDF2 加随机盐与高迭代次数。
+// 标准库没有 crypto/pbkdf2（Go 1.23 才加入），这里用 crypto/hmac 自行实现，
+// 保持「零第三方依赖」的前提。
+
+// pbkdf2Key 标准 PBKDF2(HMAC-SHA256) 实现
 func pbkdf2Key(pw, salt []byte, iter, keyLen int) []byte {
 	hLen := sha256.Size
 	numBlocks := (keyLen + hLen - 1) / hLen
@@ -561,8 +569,10 @@ func checkAuth(w http.ResponseWriter, r *http.Request) bool {
 	// 'self'，把 login.html 的内联脚本外置成了 /login.js —— 而下面那条
 	// 「未登录访问静态资源一律 302 到 /login」会把这个脚本一起拦掉，
 	// 结果是登录页拿到 HTML 却装不上提交逻辑，任何人都登不进去（自锁）。
-	// 按精确文件名放行：不含目录成分，serveStatic 走 embed 名查表，无穿越面
-	if p == "/login.js" {
+	// 按精确文件名放行：不含目录成分，serveStatic 走 embed 名查表，无穿越面。
+	// theme.js 同理：登录页要跟随管理界面的深浅主题就得加载它，漏掉的话
+	// 它会被 302 到 /login，浏览器拿到一份 HTML 当脚本执行、被 MIME 检查拦下
+	if p == "/login.js" || p == "/theme.js" {
 		return true
 	}
 	// 管理界面与静态资源：未登录一律 302 到登录页。
@@ -625,8 +635,7 @@ func checkAuth(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// ---------------- 下载授权 ticket（区分「真续传」与「伪造 Range」） ----------------
-
+// handleLogin 登录页提交：验证账号密码（复用防爆破），签发 Cookie 会话
 func handleLogin(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		User string `json:"user"`
@@ -823,5 +832,3 @@ func handlePasswordChange(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "kickedSessions": kicked})
 }
-
-// appendShareLog 记录分享访问日志，每条最多保留 50 条

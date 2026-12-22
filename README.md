@@ -188,6 +188,9 @@ sudo nginx -t && sudo systemctl reload nginx
 | GET | `/api/ipgeo?ips=a,b,c` | 批量查询 IP 归属地（单批 ≤30，并发 ≤4；数据源 UAPIs，区县级 + 运营商；配置 `UAPI_KEY` 或 `data/config.json` 的 `uapiKey` 走计费额度，默认访客积分） |
 | DELETE | `/api/share?token=` | 撤销分享 |
 | POST | `/api/zip` | 多选打包：`{"paths":["a.txt","dir"]}` → 流式 ZIP 下载 |
+| POST | `/api/zip/prepare` | 同样的路径参数，返回一分钟内可使用一次的下载编号 `ticket` |
+| GET | `/api/zip?ticket=...` | 使用下载编号取得 ZIP 流，仍需管理端认证 |
+| GET | `/api/shares?summary=1` | 文件列表使用的分享状态摘要 |
 | GET | `/api/trash` | 回收站列表 |
 | POST | `/api/trash/restore` | 恢复：`{"name":"回收站内条目名"}` |
 | POST | `/api/trash/purge` | 彻底删除单个条目 |

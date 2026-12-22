@@ -199,26 +199,25 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 			Fails     int    `json:"fails"`
 		}
 		days := make([]dayStat, 30)
-		now := time.Now().Local()
+		var starts [31]int64
+		now := time.Now()
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 		for i := range days {
-			days[i].Date = now.AddDate(0, 0, -(29 - i)).Format("01-02")
+			day := today.AddDate(0, 0, i-29)
+			days[i].Date = day.Format("01-02")
+			starts[i] = day.UnixMilli()
 		}
-		midnight := func(t time.Time) time.Time {
-			t = t.Local()
-			return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
-		}
-		today0 := midnight(now)
+		starts[len(days)] = today.AddDate(0, 0, 1).UnixMilli()
 		shareMu.Lock()
 		for _, s := range shares {
 			if s == nil {
 				continue
 			}
 			for _, l := range s.Log {
-				diff := int(today0.Sub(midnight(time.UnixMilli(l.At))).Hours() / 24)
-				if diff < 0 || diff > 29 {
+				if l.At < starts[0] || l.At >= starts[len(days)] {
 					continue
 				}
-				i := 29 - diff
+				i := sort.Search(len(starts), func(i int) bool { return l.At < starts[i] }) - 1
 				switch {
 				case !l.OK:
 					days[i].Fails++
@@ -415,12 +414,38 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 		case p == "/api/share" && r.Method == http.MethodPost:
 			handleShareCreate(w, r, root)
 		case p == "/api/shares":
+			if q.Get("summary") == "1" {
+				type shareStatus struct {
+					RelPath   string `json:"relPath"`
+					Token     string `json:"token"`
+					Alive     bool   `json:"alive"`
+					CreatedAt int64  `json:"createdAt"`
+					ExpiresAt int64  `json:"expiresAt"`
+				}
+				shareMu.Lock()
+				status := make([]shareStatus, 0, len(shares))
+				for _, s := range shares {
+					status = append(status, shareStatus{s.RelPath, s.Token, aliveShare(s), s.CreatedAt, s.ExpiresAt})
+				}
+				shareMu.Unlock()
+				writeJSON(w, 200, map[string]any{"shares": status})
+				return
+			}
 			shareMu.Lock()
-			list := make([]sharePublic, 0, len(shares))
+			snapshot := make([]Share, 0, len(shares))
 			for _, s := range shares {
-				list = append(list, publicOne(s))
+				copy := *s
+				copy.Log = nil
+				snapshot = append(snapshot, copy)
 			}
 			shareMu.Unlock()
+			list := make([]sharePublic, 0, len(snapshot))
+			for i := range snapshot {
+				if r.Context().Err() != nil {
+					return
+				}
+				list = append(list, publicOne(&snapshot[i]))
+			}
 			sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt > list[j].CreatedAt })
 			writeJSON(w, 200, map[string]any{"shares": list})
 		case p == "/api/share/update" && r.Method == http.MethodPost:
@@ -462,7 +487,11 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 			handleSearch(w, r, root)
 		// 多选打包下载：POST {paths:[相对路径...]} → 流式 zip
 		case p == "/api/zip" && r.Method == http.MethodPost:
-			handleZipDownload(w, r, root)
+			handleZipDownload(w, r, root, false)
+		case p == "/api/zip/prepare" && r.Method == http.MethodPost:
+			handleZipDownload(w, r, root, true)
+		case p == "/api/zip" && r.Method == http.MethodGet:
+			handlePreparedZipDownload(w, r, root)
 		// 回收站：列表 / 恢复 / 彻底删除 / 清空
 		case p == "/api/trash" && r.Method == http.MethodGet:
 			writeJSON(w, 200, map[string]any{"items": trashList(root), "retentionDays": envInt("TRASH_DAYS", 7)})
@@ -517,6 +546,16 @@ func handleBrowse(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"path": p, "parent": filepath.Dir(p), "entries": entries, "isRoot": false})
 }
 
+// decodeStrict 严格 JSON 解码：语法错误或含未知字段都报错。
+// 避免手写 API 时字段名拼错被静默忽略（如把 expireSeconds 写成
+// expireHours，过期时间丢失、链接静默变成永久有效）。
+//
+// 解析细节只记服务端日志；对外统一返回固定文案——原始解析错误
+// （json: cannot unmarshal ... 等）会向客户端暴露后端语言与内部
+// 结构体定义，属于信息泄露。
+//
+// 请求体套 MaxBytesReader 封顶 1 MiB：/api/login 在认证前就可达，
+// 不限的话客户端可以流式灌入超大 JSON 把内存吃爆。
 func decodeStrict(w http.ResponseWriter, r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()

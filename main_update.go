@@ -25,6 +25,7 @@ import (
 	"time"
 )
 
+// builtinChangelog 解码构建时注入的更新日志；空串表示未注入（本地构建/容器）
 func builtinChangelog() string {
 	if strings.TrimSpace(changelogB64) == "" {
 		return ""
@@ -47,6 +48,10 @@ type ghRelease struct {
 	HTMLURL string `json:"html_url"`
 }
 
+// githubAPIBase GitHub REST API 根地址。做成变量只是为了让「检查失败也缓存」
+// 这段逻辑能指向本地测试服务，运行期没有任何地方改它
+var githubAPIBase = "https://api.github.com"
+
 // ghCompare GitHub compare API 的提交列表
 type ghCompare struct {
 	Commits []struct {
@@ -57,6 +62,7 @@ type ghCompare struct {
 	} `json:"commits"`
 }
 
+// verNums 把 "v1.2.3" 解析成 [1,2,3]（无法解析的段按 0 处理）
 func verNums(v string) [3]int {
 	var out [3]int
 	for i, part := range strings.SplitN(strings.TrimPrefix(strings.TrimSpace(v), "v"), ".", 3) {
@@ -102,21 +108,33 @@ func isReleaseVersion() bool {
 }
 
 // checkLatestRelease 查 GitHub 最新 Release（带缓存；服务端代理，规避浏览器跨域）。
-// HTTP 请求在锁外完成：锁内发 6s 超时的请求会让并发「检查更新」串行阻塞
+// HTTP 请求在锁外完成：锁内发 6s 超时的请求会让并发「检查更新」串行阻塞。
+//
+// 成功缓存 updateCacheTTL，失败也缓存 updateFailTTL：只缓存成功的话，服务器连不上
+// GitHub（境内部署的常态）时每次 /api/version 都要重新空等一个 6s 超时——刷新页面、
+// 更新后等待服务恢复的轮询都会被它拖慢。失败的结论短时间内不会变，没必要反复求证
 func checkLatestRelease(force bool) (*ghRelease, error) {
 	updMu.Lock()
 	now := time.Now().UnixMilli()
-	if !force && updCheckedAt > 0 && now-updCheckedAt < updateCacheTTL {
-		// 返回副本而非 &updCache：调用方在锁外读 TagName/Body/HTMLURL，
-		// 直接交出全局指针会与并发 force 查询的 updCache = rel 赋值竞争
-		snapshot := updCache
-		updMu.Unlock()
-		return &snapshot, nil
+	if !force && updCheckedAt > 0 {
+		if updCache.TagName != "" && now-updCheckedAt < updateCacheTTL {
+			// 返回副本而非 &updCache：调用方在锁外读 TagName/Body/HTMLURL，
+			// 直接交出全局指针会与并发 force 查询的 updCache = rel 赋值竞争
+			snapshot := updCache
+			updMu.Unlock()
+			return &snapshot, nil
+		}
+		if updErr != "" && now-updCheckedAt < updateFailTTL {
+			// 返回副本：updErr 会被并发的下一次查询改写
+			err := errors.New(updErr)
+			updMu.Unlock()
+			return nil, err
+		}
 	}
 	updMu.Unlock()
 
 	req, err := http.NewRequest("GET",
-		fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", updateRepo), nil)
+		fmt.Sprintf("%s/repos/%s/releases/latest", githubAPIBase, updateRepo), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -124,23 +142,31 @@ func checkLatestRelease(force bool) (*ghRelease, error) {
 	client := &http.Client{Timeout: updateTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接 GitHub: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("GitHub API 返回 %d", resp.StatusCode)
+		err = fmt.Errorf("无法连接 GitHub: %w", err)
+	} else {
+		defer resp.Body.Close()
 	}
 	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, err
+	if err == nil && resp.StatusCode != 200 {
+		err = fmt.Errorf("GitHub API 返回 %d", resp.StatusCode)
 	}
-	if rel.TagName == "" {
-		return nil, errors.New("GitHub 未返回版本号")
+	if err == nil {
+		if err = json.NewDecoder(resp.Body).Decode(&rel); err == nil && rel.TagName == "" {
+			err = errors.New("GitHub 未返回版本号")
+		}
 	}
 	updMu.Lock()
-	updCache = rel
 	updCheckedAt = time.Now().UnixMilli()
+	if err != nil {
+		updErr = err.Error()
+		updCache = ghRelease{} // 失败必须清掉旧的成功缓存：否则它会被刷新过的时间戳一直「续命」
+	} else {
+		updCache, updErr = rel, ""
+	}
 	updMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return &rel, nil
 }
 
@@ -194,8 +220,8 @@ func releaseNotesOf(tag string) (string, error) {
 	}
 	notesMu.Unlock() // HTTP 在锁外（同 checkLatestRelease），并发查询不串行阻塞
 	var rel ghRelease
-	if err := ghGetJSON(fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s",
-		updateRepo, url.PathEscape(tag)), &rel); err != nil {
+	if err := ghGetJSON(fmt.Sprintf("%s/repos/%s/releases/tags/%s",
+		githubAPIBase, updateRepo, url.PathEscape(tag)), &rel); err != nil {
 		return "", err
 	}
 	notes := enrichNotes(tag, rel.Body)
@@ -281,7 +307,7 @@ func enrichNotes(tag, body string) string {
 // prevTagOf 在 Release 列表（按时间倒序）里找到 tag 的上一个版本
 func prevTagOf(tag string) string {
 	var list []ghRelease
-	if err := ghGetJSON(fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=10", updateRepo), &list); err != nil {
+	if err := ghGetJSON(fmt.Sprintf("%s/repos/%s/releases?per_page=10", githubAPIBase, updateRepo), &list); err != nil {
 		return ""
 	}
 	for i := 0; i+1 < len(list); i++ {
@@ -320,8 +346,8 @@ func writeCommitNote(b *strings.Builder, msg string) bool {
 // commitsBetween 取两个 tag 之间的提交记录（旧 -> 新，最多 30 条，含说明正文）
 func commitsBetween(base, head string) (string, error) {
 	var cmp ghCompare
-	if err := ghGetJSON(fmt.Sprintf("https://api.github.com/repos/%s/compare/%s...%s",
-		updateRepo, url.PathEscape(base), url.PathEscape(head)), &cmp); err != nil {
+	if err := ghGetJSON(fmt.Sprintf("%s/repos/%s/compare/%s...%s",
+		githubAPIBase, updateRepo, url.PathEscape(base), url.PathEscape(head)), &cmp); err != nil {
 		return "", err
 	}
 	var b strings.Builder
@@ -343,8 +369,8 @@ func commitsOfRef(ref string) (string, error) {
 			Message string `json:"message"`
 		} `json:"commit"`
 	}
-	if err := ghGetJSON(fmt.Sprintf("https://api.github.com/repos/%s/commits?sha=%s&per_page=30",
-		updateRepo, url.PathEscape(ref)), &list); err != nil {
+	if err := ghGetJSON(fmt.Sprintf("%s/repos/%s/commits?sha=%s&per_page=30",
+		githubAPIBase, updateRepo, url.PathEscape(ref)), &list); err != nil {
 		return "", err
 	}
 	var b strings.Builder
@@ -573,10 +599,12 @@ func scheduleRestart(epoch int64) {
 				cancel()
 				flushSharesOnExit()
 				// exec 失败必须如实上报：吞掉错误后无条件报「完成」，
-				// 实际进程还跑在旧二进制上，用户会被假状态误导
+				// 实际进程还跑在旧二进制上，用户会被假状态误导。
+				// 监听已经关了、main 正等着放行：这里不放行，进程会一直停在一个不再服务的状态
 				if errno := syscall.Exec(exe, os.Args, os.Environ()); errno != nil {
 					setUpd("error", "重启失败（"+errno.Error()+"），二进制已替换，请手动重启服务进程")
 					updRelease(epoch)
+					releaseMain()
 					return
 				}
 				return // exec 成功：进程映像已被替换，无需释放名额
@@ -592,12 +620,11 @@ func scheduleRestart(epoch int64) {
 	}()
 }
 
-// runSelfUpdate 后台执行完整更新流程
 // getReleaseByTag 查询指定 tag 的 Release（用于「更新到指定版本」）
 func getReleaseByTag(tag string) (*ghRelease, error) {
 	var rel ghRelease
-	err := ghGetJSON(fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s",
-		updateRepo, url.PathEscape(tag)), &rel)
+	err := ghGetJSON(fmt.Sprintf("%s/repos/%s/releases/tags/%s",
+		githubAPIBase, updateRepo, url.PathEscape(tag)), &rel)
 	if err != nil {
 		return nil, err
 	}
@@ -691,6 +718,7 @@ func releaseDigestMatches(tag, asset, path string) (ok bool, checked bool) {
 	return true, true
 }
 
+// runSelfUpdate 后台执行完整更新流程：查版本 → 下载校验 → 替换二进制 → 重启
 func runSelfUpdate(epoch int64, target string) {
 	// armed 后名额交给 scheduleRestart：在「二进制已换、进程还没重启」的窗口里
 	// 必须继续挡住新任务，否则下一次更新会与即将 exec 的这次叠在一起

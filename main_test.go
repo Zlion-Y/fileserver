@@ -1,15 +1,62 @@
 package main
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestUploadGCKeepsActiveSession(t *testing.T) {
+	sess := &uploadSession{ID: "test-gc", Dir: t.TempDir(), LastActive: time.Now().Add(-2 * uploadTempTTL)}
+	part := filepath.Join(sess.Dir, uploadTempPrefix+sess.ID+uploadTempSuffix)
+	if err := os.WriteFile(part, []byte("part"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upSessMu.Lock()
+	upSessMap[sess.ID] = sess
+	upSessMu.Unlock()
+	t.Cleanup(func() {
+		upSessMu.Lock()
+		delete(upSessMap, sess.ID)
+		upSessMu.Unlock()
+	})
+
+	// 活跃分片正持有会话锁，即使上次更新时间已过期也不能清理。
+	sess.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		gcUploadSessions()
+		close(done)
+	}()
+	select {
+	case <-done:
+		sess.mu.Unlock()
+	case <-time.After(2 * time.Second):
+		sess.mu.Unlock()
+		<-done
+		t.Fatal("清理任务不应等待正在写入的分片")
+	}
+	if _, err := os.Stat(part); err != nil {
+		t.Fatalf("清理误删了正在上传的分片: %v", err)
+	}
+	gcUploadSessions()
+	if _, err := os.Stat(part); !os.IsNotExist(err) {
+		t.Fatalf("闲置且过期的分片应被删除: %v", err)
+	}
+	if s := lockUploadSession(sess.ID); s != nil {
+		s.mu.Unlock()
+		t.Fatal("已清理的会话不应继续接受请求")
+	}
+}
 
 // ---------------- safeJoin / pathWithin ----------------
 
@@ -197,6 +244,22 @@ func TestMoveToTrashFile(t *testing.T) {
 	}
 	if b, err := os.ReadFile(trashed); err != nil || string(b) != "data" {
 		t.Fatalf("回收站内文件内容丢失: %v / %q", err, b)
+	}
+}
+
+// TestMoveToTrashRefusesRoot 所有删除入口都汇到 moveToTrash：根目录必须在这里被兜住，
+// 不能指望每个调用方都把「与根目录等价的各种写法」判全
+func TestMoveToTrashRefusesRoot(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "keep.txt"), "KEEP")
+	if _, err := moveToTrash(root, root); err == nil {
+		t.Fatal("根目录不能被移入回收站")
+	}
+	if _, err := os.Stat(filepath.Join(root, trashDirName)); !os.IsNotExist(err) {
+		t.Fatalf("拒绝时不应顺手创建回收站目录，err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "keep.txt")); err != nil {
+		t.Fatalf("根目录内容受影响: %v", err)
 	}
 }
 
@@ -418,4 +481,174 @@ func TestDecodeStrict(t *testing.T) {
 	if err := decodeStrict(httptest.NewRecorder(), empty, &v); err == nil {
 		t.Fatal("空 body 未被拒绝")
 	}
+}
+
+// ---------------- 优雅关闭 ----------------
+
+// newHoldServer 起一个「请求挂起到 finish() 才返回」的服务。
+// 返回 http.Server（即 gracefulShutdown 要关的对象）、地址、放行函数与「请求已进入处理函数」信号
+func newHoldServer(t *testing.T) (*http.Server, string, func(), chan struct{}) {
+	t.Helper()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	finish := func() { once.Do(func() { close(release) }) }
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		_, _ = w.Write([]byte("done"))
+	}))
+	t.Cleanup(func() {
+		finish()
+		ts.Close()
+	})
+	return ts.Config, ts.URL, finish, entered
+}
+
+// 等到监听确实关了（新连接被拒）；返回是否在超时前等到
+func waitListenerClosed(t *testing.T, url string, timeout time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := http.Get(url); err != nil {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
+}
+
+// 在途请求没结束之前不能算「已收尾」，且期间不再接受新连接；
+// 请求结束后要完整拿到响应（这正是优雅关闭要保住的东西）
+func TestGracefulShutdownWaitsForInFlight(t *testing.T) {
+	srv, url, finish, entered := newHoldServer(t)
+	sig := make(chan os.Signal, 2)
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		r, err := http.Get(url)
+		if err != nil {
+			resCh <- result{err: err}
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		resCh <- result{status: r.StatusCode, body: string(b)}
+	}()
+	<-entered
+
+	done := make(chan shutdownReason, 1)
+	go func() { done <- gracefulShutdown(sig, srv, 5*time.Second) }()
+
+	if !waitListenerClosed(t, url, 3*time.Second) {
+		t.Fatal("关闭开始后仍在接受新连接")
+	}
+	select {
+	case r := <-done:
+		t.Fatalf("在途请求还没结束就返回了：%v", r)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	finish()
+	select {
+	case r := <-resCh:
+		if r.err != nil || r.status != http.StatusOK || r.body != "done" {
+			t.Fatalf("在途请求没能正常收尾：%+v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("在途请求迟迟没有结束")
+	}
+	if r := <-done; r != shutdownDrained {
+		t.Fatalf("期望 shutdownDrained，实际 %v", r)
+	}
+}
+
+// 等待期间再次收到信号：不等在途请求，立即返回
+func TestGracefulShutdownSecondSignalReturnsAtOnce(t *testing.T) {
+	srv, url, _, entered := newHoldServer(t)
+	sig := make(chan os.Signal, 2)
+	go func() {
+		r, _ := http.Get(url)
+		if r != nil {
+			r.Body.Close()
+		}
+	}()
+	<-entered
+
+	done := make(chan shutdownReason, 1)
+	go func() { done <- gracefulShutdown(sig, srv, 10*time.Second) }()
+	if !waitListenerClosed(t, url, 3*time.Second) {
+		t.Fatal("监听没有关闭")
+	}
+	select {
+	case r := <-done:
+		t.Fatalf("在途请求未结束、也没有第二次信号，却提前返回了：%v", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	sig <- syscall.SIGINT
+	select {
+	case r := <-done:
+		if r != shutdownAgain {
+			t.Fatalf("期望 shutdownAgain，实际 %v", r)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("第二次信号后没有立即返回")
+	}
+}
+
+// 宽限期到了在途请求还没完：按超时返回（调用方据此强制退出）
+func TestGracefulShutdownTimesOut(t *testing.T) {
+	srv, url, _, entered := newHoldServer(t)
+	sig := make(chan os.Signal, 1)
+	go func() {
+		r, _ := http.Get(url)
+		if r != nil {
+			r.Body.Close()
+		}
+	}()
+	<-entered
+
+	const grace = 300 * time.Millisecond
+	start := time.Now()
+	if r := gracefulShutdown(sig, srv, grace); r != shutdownTimeout {
+		t.Fatalf("期望 shutdownTimeout，实际 %v", r)
+	}
+	if el := time.Since(start); el < grace {
+		t.Fatalf("没等够宽限期就返回了：%v", el)
+	}
+}
+
+// 交接：主动关闭一旦发起，main 必须等到 releaseMain 才能退出；
+// shutdownServer 自己不放行（自更新在它之后还要 exec）
+func TestShutdownHandoffHoldsMainUntilReleased(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+	old := httpSrv
+	httpSrv = ts.Config
+	defer func() {
+		httpSrv = old
+		shutdownStarted.Store(false)
+	}()
+
+	shutdownServer(context.Background())
+	if !shutdownStarted.Load() {
+		t.Fatal("shutdownServer 没有标记「关闭已发起」")
+	}
+	select {
+	case <-mainRelease:
+		t.Fatal("收尾还没做完就放行了 main")
+	default:
+	}
+	releaseMain()
+	select {
+	case <-mainRelease:
+	default:
+		t.Fatal("releaseMain 之后 main 仍被拦着")
+	}
+	releaseMain() // 重复调用不应 panic
 }

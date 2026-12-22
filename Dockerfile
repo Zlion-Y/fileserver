@@ -1,5 +1,5 @@
 # ---------- 构建阶段 ----------
-FROM golang:1.24-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 # 传 --build-arg VERSION=v1.2.3 注入真实版本号；默认 dev 为非发布版本，
 # 网页会显示「非发布版本」并禁用一键更新（容器里替换二进制 + 重启没有意义）

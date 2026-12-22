@@ -31,22 +31,34 @@ windows/amd64
 darwin/amd64
 darwin/arm64
 "
-PLATFORMS="${PLATFORMS:-$DEFAULT_PLATFORMS}"
+targets=("$@")
+if [ "${#targets[@]}" -eq 0 ]; then
+  # PLATFORMS 与默认清单均为按空白分隔的目标列表。
+  read -r -d '' -a targets <<< "${PLATFORMS:-$DEFAULT_PLATFORMS}" || true
+fi
+if [ "${#targets[@]}" -eq 0 ]; then
+  echo "没有指定编译目标" >&2
+  exit 1
+fi
 
 command -v go >/dev/null 2>&1 || { echo "未检测到 Go，请先安装: https://go.dev/dl/ (apt/yum 安装亦可)"; exit 1; }
 command -v gofmt >/dev/null 2>&1 && gofmt -l . | grep -v '^public/' || true
 
 mkdir -p "$OUT"
-echo "编译目标: $(echo $PLATFORMS)"
+echo "编译目标: ${targets[*]}"
 echo
 
-for p in $PLATFORMS; do
+built=()
+for p in "${targets[@]}"; do
   GOOS="${p%%/*}"
   rest="${p#*/}"
   GOARCH="${rest%%/*}"
   variant=""
   if [ "$rest" != "$GOARCH" ]; then variant="${rest#*/}"; fi
-  [ "$GOOS" = "$p" ] && { echo "跳过非法目标: $p"; continue; }
+  if [[ "$GOOS" == "$p" || -z "$GOOS" || -z "$GOARCH" || "$variant" == */* ]]; then
+    echo "非法目标: $p" >&2
+    exit 1
+  fi
 
   export CGO_ENABLED=0 GOOS GOARCH
   unset GOARM GOAMD64 GOMIPS GO386 2>/dev/null || true
@@ -59,30 +71,36 @@ for p in $PLATFORMS; do
       # GOARM 不是 runtime 公开 API，产物名/版本接口需要时经 ldflags 注入
       ARM_LDFLAGS="-X main.goarmBuild=${GOARM}"
       ;;
-    amd64) [ -n "$variant" ] && export GOAMD64="$variant" ;;
+    amd64) if [ -n "$variant" ]; then export GOAMD64="$variant"; suffix="${suffix}_${variant}"; fi ;;
     mips*)
       # 老路由器（MT7621 等）多为软浮点，默认 softfloat 更稳；需要硬浮点可写 linux/mipsle/hardfloat
-      if [ -n "$variant" ]; then export GOMIPS="$variant"; else export GOMIPS=softfloat; fi
+      if [ -n "$variant" ]; then
+        export GOMIPS="$variant"
+        if [ "$variant" != softfloat ]; then suffix="${suffix}_${variant}"; fi
+      else
+        export GOMIPS=softfloat
+      fi
       ;;
-    386) [ -n "$variant" ] && export GO386="$variant" ;;
+    386) if [ -n "$variant" ]; then export GO386="$variant"; suffix="${suffix}_${variant}"; fi ;;
+    *) if [ -n "$variant" ]; then echo "目标不支持变体: $p" >&2; exit 1; fi ;;
   esac
 
   bin="$OUT/${NAME}_${suffix}"
   if [ "$GOOS" = "windows" ]; then bin="${bin}.exe"; fi
 
   printf '  -> %-28s' "$(basename "$bin")"
-  if go build -trimpath -ldflags "$LDFLAGS $ARM_LDFLAGS" -o "$bin" . 2>/tmp/goerr; then
+  if go build -trimpath -ldflags "$LDFLAGS $ARM_LDFLAGS" -o "$bin" .; then
+    built+=("$(basename "$bin")")
     printf 'OK  %s\n' "$(du -h "$bin" | cut -f1)"
   else
-    printf '失败\n'; cat /tmp/goerr; exit 1
+    printf '失败\n'; exit 1
   fi
 done
 
 echo
 echo "产物目录: $OUT"
-ls -lh "$OUT" | tail -n +2 | awk '{printf "  %-28s %s\n", $9, $5}'
 # 与 release.yml 同名同格式的校验文件：装机脚本和使用者都要能验完整性
-( cd "$OUT" && sha256sum ${NAME}_* > SHA256SUMS && echo "已生成 $OUT/SHA256SUMS" )
+( cd "$OUT" && sha256sum "${built[@]}" > SHA256SUMS && echo "已生成 $OUT/SHA256SUMS" )
 echo
 echo "运行示例（Linux 服务器）:"
 echo "  scp $OUT/${NAME}_linux_amd64 root@server:/usr/local/bin/fileserver"

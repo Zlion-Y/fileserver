@@ -1,8 +1,8 @@
 package main
 
 import (
+	"encoding/xml"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -14,6 +14,14 @@ import (
 	"strconv"
 	"strings"
 )
+
+// ---------------- WebDAV（Class 1 最小子集） ----------------
+//
+// 面向 Salt Player / foobar2000 / N_player 等音乐播放器与常规 WebDAV 客户端：
+// OPTIONS / PROPFIND / GET / HEAD / PUT / MKCOL / DELETE / MOVE / PROPPATCH。
+// 不实现 LOCK/UNLOCK（Class 2），Windows 资源管理器「映射网络驱动器」需要锁，不受支持。
+// 鉴权：Basic（用户名/密码同管理端）或登录会话 Cookie；未启用认证时开放访问。
+// 根路径即文件根目录：/dav/ = 根，/dav/音乐/a.mp3 = 根内相对路径。
 
 const davPathPrefix = "/dav"
 
@@ -88,6 +96,10 @@ func davHref(rel string, isDir bool) string {
 }
 
 func davPropfind(w http.ResponseWriter, r *http.Request, root, rel string) {
+	// 目录型 URL 通常带尾斜杠（PROPFIND /dav/music/）。rel 保留着它的话，资源自身的
+	// href 会拼成 /dav/music//、displayname 取到空串，递归子项再拼一层就是
+	// /dav/music//a.mp3 —— 严格一些的客户端与反代会把 // 当成另一个路径
+	rel = strings.Trim(rel, "/")
 	p, err := davResolve(root, rel)
 	if err != nil {
 		w.WriteHeader(400)
@@ -112,6 +124,7 @@ func davPropfind(w http.ResponseWriter, r *http.Request, root, rel string) {
 			`<D:error xmlns:D="DAV:"><D:invalid-depth/></D:error>`))
 		return
 	}
+	ctx := r.Context()
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
 	b.WriteString(`<D:multistatus xmlns:D="DAV:">`)
@@ -122,44 +135,77 @@ func davPropfind(w http.ResponseWriter, r *http.Request, root, rel string) {
 		// 不查 Depth 或明确要 infinity 时，会把「没列出来的」当成「服务端没有的」，
 		// 配上 delete-sync 就是一次静默删远端 —— 宁可如实报错，也不能给半棵树
 		truncated := false
+		var readErr error
 		if depth == "1" {
 			items, err := os.ReadDir(p)
-			if err == nil {
-				for _, it := range items {
-					if davSkipEntry(rel, it) {
-						continue
-					}
-					info, err := it.Info()
-					if err != nil {
-						continue
-					}
-					davWriteResponse(&b, davJoinRel(rel, it.Name()), info)
-					n++
+			readErr = err
+			for _, it := range items {
+				if ctx.Err() != nil {
+					return
 				}
+				if davSkipEntry(rel, it) {
+					continue
+				}
+				info, err := it.Info()
+				if os.IsNotExist(err) {
+					continue
+				}
+				if err != nil {
+					readErr = err
+					break
+				}
+				davWriteResponse(&b, davJoinRel(rel, it.Name()), info)
 			}
 		} else {
-			_ = filepath.WalkDir(p, func(cp string, d fs.DirEntry, e error) error {
-				if e != nil || cp == p {
+			readErr = filepath.WalkDir(p, func(cp string, d fs.DirEntry, e error) error {
+				if ctx.Err() != nil {
+					return fs.SkipAll
+				}
+				if e != nil {
+					return e
+				}
+				if cp == p {
 					return nil
 				}
-				if d.IsDir() && davSkipEntry(rel, d) {
+				// 回收站只存在于根目录这一层：旧写法把「被请求目录的 rel」原样传给
+				// 每一层，递归到子目录里用户自建的 .trash 时同样跳过，与 handleList /
+				// zipAdd 的口径不一致。只跳过紧贴根目录的那一个
+				if d.IsDir() && rel == "" && d.Name() == trashDirName && filepath.Dir(cp) == p {
 					return fs.SkipDir
 				}
-				if davSkipEntry(rel, d) {
+				if isUploadTemp(d.Name()) {
 					return nil
 				}
 				info, err := d.Info()
-				if err != nil {
+				if os.IsNotExist(err) {
 					return nil
 				}
-				child := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(cp, p), string(filepath.Separator)))
-				davWriteResponse(&b, child, info)
+				if err != nil {
+					return err
+				}
+				// href 必须带上「被请求目录自身」的路径前缀：child 只是相对 p 的路径，
+				// 直接输出等于把 /dav/music/ 的递归结果全部拍平到 /dav/ 根下——
+				// 同步类客户端按 href 去取文件，只会 404 或取到根目录的同名文件
+				child := davJoinRel(rel, filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(cp, p), string(filepath.Separator))))
 				if n++; n > davPropfindMax {
 					truncated = true
 					return fs.SkipAll
 				}
+				davWriteResponse(&b, child, info)
 				return nil
 			})
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if readErr != nil {
+			log.Printf("[WebDAV] 读取目录失败: %v", readErr)
+			status := http.StatusInternalServerError
+			if os.IsPermission(readErr) {
+				status = http.StatusForbidden
+			}
+			w.WriteHeader(status)
+			return
 		}
 		if truncated {
 			log.Printf("[WebDAV] PROPFIND Depth: infinity 在 %s 下超过 %d 条，按 depth-not-supported 拒绝", p, davPropfindMax)
@@ -173,7 +219,7 @@ func davPropfind(w http.ResponseWriter, r *http.Request, root, rel string) {
 	b.WriteString(`</D:multistatus>`)
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
 	w.WriteHeader(207)
-	_, _ = w.Write([]byte(b.String()))
+	_, _ = io.WriteString(w, b.String())
 }
 
 // davPropfindMax infinity 递归的条目上限：超限不如如实报错，
@@ -195,27 +241,12 @@ func davJoinRel(rel, name string) string {
 	return rel + "/" + name
 }
 
-// davText XML 文本节点安全化：转义五个实体，并把 XML 1.0 不允许出现的
-// C0 控制字符（保留 TAB/LF/CR）替换为 U+FFFD。
-// davPut 接受任何 safeJoin 允许的名字，Linux 侧一个名为 "a\x01b.txt" 的文件
-// 就能让整份 207 响应变成畸形 XML —— 于是该目录对所有 DAV 客户端不可列
-func davText(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
-			r = '\uFFFD'
-		}
-		b.WriteRune(r)
-	}
-	return htmlEsc(b.String())
-}
-
 // davWriteResponse 单个资源的 propstat XML
 func davWriteResponse(b *strings.Builder, rel string, st os.FileInfo) {
 	isDir := st.IsDir()
-	b.WriteString(`<D:response>`)
-	b.WriteString(`<D:href>` + davHref(rel, isDir) + `</D:href>`)
-	b.WriteString(`<D:propstat><D:prop>`)
+	b.WriteString(`<D:response><D:href>`)
+	_ = xml.EscapeText(b, []byte(davHref(rel, isDir)))
+	b.WriteString(`</D:href><D:propstat><D:prop>`)
 	name := rel
 	if i := strings.LastIndex(rel, "/"); i >= 0 {
 		name = rel[i+1:]
@@ -223,24 +254,35 @@ func davWriteResponse(b *strings.Builder, rel string, st os.FileInfo) {
 	if name == "" {
 		name = "/"
 	}
-	b.WriteString(`<D:displayname>` + davText(name) + `</D:displayname>`)
+	b.WriteString(`<D:displayname>`)
+	_ = xml.EscapeText(b, []byte(name))
+	b.WriteString(`</D:displayname>`)
+	var scratch [64]byte
 	if !isDir {
-		b.WriteString(`<D:getcontentlength>` + strconv.FormatInt(st.Size(), 10) + `</D:getcontentlength>`)
+		b.WriteString(`<D:getcontentlength>`)
+		b.Write(strconv.AppendInt(scratch[:0], st.Size(), 10))
+		b.WriteString(`</D:getcontentlength>`)
 		ct := "application/octet-stream"
 		if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(name))); t != "" {
 			ct = t
 		}
-		b.WriteString(`<D:getcontenttype>` + davText(ct) + `</D:getcontenttype>`)
+		b.WriteString(`<D:getcontenttype>`)
+		_ = xml.EscapeText(b, []byte(ct))
+		b.WriteString(`</D:getcontenttype>`)
 	}
 	if isDir {
 		b.WriteString(`<D:resourcetype><D:collection/></D:resourcetype>`)
 	} else {
 		b.WriteString(`<D:resourcetype/>`)
 	}
-	b.WriteString(`<D:getlastmodified>` + st.ModTime().UTC().Format(http.TimeFormat) + `</D:getlastmodified>`)
-	b.WriteString(`<D:getetag>"` + fmt.Sprintf("%x-%x", st.Size(), st.ModTime().UnixNano()) + `"</D:getetag>`)
-	b.WriteString(`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`)
-	b.WriteString(`</D:response>`)
+	mod := st.ModTime()
+	b.WriteString(`<D:getlastmodified>`)
+	b.Write(mod.UTC().AppendFormat(scratch[:0], http.TimeFormat))
+	b.WriteString(`</D:getlastmodified><D:getetag>"`)
+	b.Write(strconv.AppendInt(scratch[:0], st.Size(), 16))
+	b.WriteByte('-')
+	b.Write(strconv.AppendInt(scratch[:0], mod.UnixNano(), 16))
+	b.WriteString(`"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)
 }
 
 func davGet(w http.ResponseWriter, r *http.Request, root, rel string) {
@@ -260,7 +302,7 @@ func davGet(w http.ResponseWriter, r *http.Request, root, rel string) {
 		var b strings.Builder
 		b.WriteString(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>`)
 		b.WriteString(htmlEsc(rel))
-		b.WriteString(`</title><style>body{font-family:sans-serif;margin:24px}a{display:block;padding:6px 0;font-size:15px}</style></head><body><h2>/`)
+		b.WriteString(`</title>` + visitorPageTheme + `<style>body{font-family:sans-serif;margin:24px;background:var(--bg);color:var(--fg)}a{display:block;padding:6px 0;font-size:15px;color:var(--p)}</style></head><body><h2>/`)
 		b.WriteString(htmlEsc(rel))
 		b.WriteString(`</h2>`)
 		for _, it := range items {
@@ -278,7 +320,7 @@ func davGet(w http.ResponseWriter, r *http.Request, root, rel string) {
 			if it.IsDir() {
 				name += "/"
 			}
-			b.WriteString(`<a href="` + davHref(child, it.IsDir()) + `">` + htmlEsc(name) + `</a>`)
+			b.WriteString(`<a href="` + htmlEsc(davHref(child, it.IsDir())) + `">` + htmlEsc(name) + `</a>`)
 		}
 		b.WriteString(`</body></html>`)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -296,10 +338,10 @@ func davGet(w http.ResponseWriter, r *http.Request, root, rel string) {
 	}
 	defer f.Close()
 	// 内联返回（不设 attachment）：播放器按 Content-Type 流式读取，Range 拖动由 ServeContent 处理。
-	// 例外：text/html 与 SVG 同源内联渲染会执行其中脚本（CSP 的 unsafe-inline 拦不住），
-	// 是已登录上下文的存储型 XSS 面，一律强制按附件下载
+	// 例外：会被浏览器当文档渲染并执行其中脚本的类型（见 forceAttachmentExt），同源内联
+	// 就是已登录上下文的存储型 XSS 面，一律强制按附件下载
 	ext := strings.ToLower(filepath.Ext(p))
-	if ext == ".html" || ext == ".htm" || ext == ".svg" {
+	if forceAttachmentExt(ext) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", contentDisposition("attachment", st.Name()))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -312,6 +354,18 @@ func davGet(w http.ResponseWriter, r *http.Request, root, rel string) {
 	}
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, r, st.Name(), st.ModTime(), f)
+}
+
+// forceAttachmentExt 这些扩展名内联返回时会被浏览器当文档渲染并执行其中脚本：
+// HTML 系、XHTML、SVG，以及可经 XSLT 生成脚本的 XML 系。是否被渲染取决于运行环境的
+// mime 数据库（部分发行版把 shtml/xhtml 也映射为 text/html），按扩展名一律拦下
+func forceAttachmentExt(ext string) bool {
+	switch ext {
+	case ".html", ".htm", ".shtml", ".shtm", ".xhtml", ".xht",
+		".svg", ".svgz", ".xml", ".xsl", ".mht", ".mhtml":
+		return true
+	}
+	return false
 }
 
 func davPut(w http.ResponseWriter, r *http.Request, root, rel string) {
@@ -348,8 +402,12 @@ func davPut(w http.ResponseWriter, r *http.Request, root, rel string) {
 	if _, err := os.Lstat(p); err == nil {
 		created = false
 	}
-	// 临时文件 + 原子替换：上传中断不会用半成品覆盖原文件
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".davput-*")
+	// 临时文件 + 原子替换：上传中断不会用半成品覆盖原文件。
+	// 命名沿用分片上传的 .fup-*.part：isUploadTemp 靠它把半成品挡在列表、
+	// 分享目录、打包之外。此前叫 .davput-*，没有任何一处识别——大文件 PUT 期间
+	// 这个临时文件会出现在管理列表里，匿名访客也能从文件夹分享里下载到它、
+	// 把它打进 zip
+	tmp, err := os.CreateTemp(filepath.Dir(p), uploadTempPrefix+"*"+uploadTempSuffix)
 	if err != nil {
 		w.WriteHeader(500)
 		return
@@ -424,7 +482,9 @@ func davDelete(w http.ResponseWriter, r *http.Request, root, rel string) {
 		w.WriteHeader(400)
 		return
 	}
-	if p == root {
+	// 大小写不敏感文件系统上，path 里换个大小写拼出的根目录与 root 字符串不等，
+	// 用 == 判定会放行到 rename（由内核报错变成一个语义不明的 500）
+	if absEqual(p, root) {
 		w.WriteHeader(403) // 不允许删除根目录
 		return
 	}
@@ -492,7 +552,7 @@ func davMove(w http.ResponseWriter, r *http.Request, root, rel string) {
 		w.WriteHeader(403)
 		return
 	}
-	if fromAbs == root || toAbs == root {
+	if absEqual(fromAbs, root) || absEqual(toAbs, root) {
 		w.WriteHeader(403)
 		return
 	}
@@ -566,13 +626,12 @@ func davProppatch(w http.ResponseWriter, rel string) {
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?>` + "\n")
 	b.WriteString(`<D:multistatus xmlns:D="DAV:"><D:response>`)
-	b.WriteString(`<D:href>` + davHref(rel, false) + `</D:href>`)
+	b.WriteString(`<D:href>`)
+	_ = xml.EscapeText(&b, []byte(davHref(rel, false)))
+	b.WriteString(`</D:href>`)
 	b.WriteString(`<D:propstat><D:prop/><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>`)
 	b.WriteString(`</D:response></D:multistatus>`)
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
 	w.WriteHeader(207)
 	_, _ = w.Write([]byte(b.String()))
 }
-
-// startTidy 定时清理：每小时清理一次过期超过 TIDY_HOURS（默认 72h）的分享记录；
-// 同时清理回收站过期条目与分享密码防爆破记录

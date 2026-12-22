@@ -5,11 +5,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>FileHub - 登录</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📁</text></svg>">
+<script src="theme.js"></script>
 <style>
 * { box-sizing: border-box; }
+/* 登录页是独立页面，不加载管理界面的 style.css，配色自带一份。
+   深浅跟随管理界面的同一个主题记忆：theme.js 在首帧前把结果写到 html[data-theme]
+   （此前写死浅色——系统是深色时，登录页白屏、登录后界面变深色，两页割裂） */
+:root {
+  color-scheme: light;
+  --bg: #F3F6FB; --card: #FFFFFF; --text: #18253C;
+  --sub: #4C5C74; --line: #E1E7F0;
+  --primary: #2563EB; --primary-hover: #1D4ED8; --button-fg: #FFFFFF;
+  --focus: #EDF3FF; --accent-bg: #E1ECFF; --err: #B42323;
+  --shadow: 0 18px 62px rgba(22,38,67,.11);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101827; --card: #182235; --text: #E8EEF9;
+  --sub: #BAC8DD; --line: #2B3A53;
+  --primary: #90B6FF; --primary-hover: #AAC7FF; --button-fg: #101827;
+  --focus: #223555; --accent-bg: #203858;
+  --err: #F87171;
+  --shadow: 0 20px 68px rgba(0,0,0,.33);
+}
 body {
-  margin: 0; background: #F4F6FA; color: #000;
-  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+  margin: 0; background: radial-gradient(ellipse at 50% 0%, var(--accent-bg), transparent 66%), var(--bg); color: var(--text);
+  font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
   display: flex; align-items: center; justify-content: center;
   min-height: 100vh; min-height: 100dvh;
   box-sizing: border-box;
@@ -17,32 +38,36 @@ body {
            calc(20px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
 }
 .card {
-  background: #fff; border-radius: 18px; padding: 36px 30px;
-  width: min(400px, 94vw); box-shadow: 0 10px 40px rgba(0,0,0,.06);
+  background: var(--card); border: 1px solid var(--line); border-radius: 20px;
+  padding: clamp(24px, 6vw, 38px); width: min(414px, 100%); box-shadow: var(--shadow);
 }
 .ic {
-  width: 56px; height: 56px; margin: 0 auto 14px; border-radius: 14px;
-  background: rgba(0,122,255,.1); color: #2563EB;
+  width: 52px; height: 52px; margin: 0 0 19px; border-radius: 13px;
+  background: var(--focus); color: var(--primary);
   display: flex; align-items: center; justify-content: center;
 }
 .ic svg { width: 28px; height: 28px; }
-h1 { font-size: 19px; text-align: center; margin: 0 0 4px; }
-.sub { font-size: 13px; color: rgba(60,60,67,.6); text-align: center; margin: 0 0 22px; }
-label { display: block; font-size: 13px; color: rgba(60,60,67,.6); margin: 14px 0 6px; }
+h1 { font-size: 28px; letter-spacing: -.025em; margin: 0 0 24px; }
+label { display: block; font-size: 13px; font-weight: 600; color: var(--sub); margin: 16px 0 7px; }
 input {
-  width: 100%; height: 46px; border: 1px solid rgba(60,60,67,.13);
+  width: 100%; height: 46px; border: 1px solid var(--line);
   border-radius: 10px; padding: 0 12px; font-size: 16px; outline: none;
+  background: transparent; color: var(--text);
   transition: border-color .15s, box-shadow .15s;
 }
-input:focus { border-color: #2563EB; box-shadow: 0 0 0 3px rgba(0,122,255,.12); }
+input::placeholder { color: var(--sub); }
+input:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--focus); }
 button {
   width: 100%; height: 46px; border: 0; border-radius: 12px;
-  background: #2563EB; color: #fff; font-size: 15px; font-weight: 500;
+  background: var(--primary); color: var(--button-fg); font-size: 15px; font-weight: 650;
   cursor: pointer; margin-top: 24px;
 }
 button:active { opacity: .85; }
+button:hover { background: var(--primary-hover); }
+button:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
 button:disabled { opacity: .5; cursor: default; }
-.err { color: #FF3B30; font-size: 13px; margin-top: 12px; text-align: center; min-height: 18px; }
+.err { color: var(--err); font-size: 13px; margin-top: 12px; }
+.err:empty { display: none; }
 </style>
 </head>
 <body>
@@ -52,15 +77,14 @@ button:disabled { opacity: .5; cursor: default; }
       <rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>
     </svg>
   </div>
-  <h1>FileHub</h1>
-  <p class="sub">请登录后继续</p>
+  <h1>登录 FileHub</h1>
   <form id="form">
     <label for="user">用户名</label>
     <input id="user" type="text" autocomplete="username" autofocus>
     <label for="pass">密码</label>
     <input id="pass" type="password" autocomplete="current-password">
     <button type="submit" id="btn">登录</button>
-    <div class="err" id="err"></div>
+    <div class="err" id="err" role="alert"></div>
   </form>
 </div>
 <script src="login.js"></script>
