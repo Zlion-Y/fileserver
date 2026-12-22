@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -62,10 +63,26 @@ type ghCompare struct {
 	} `json:"commits"`
 }
 
-// verNums 把 "v1.2.3" 解析成 [1,2,3]（无法解析的段按 0 处理）
+// displayVersion 去除旧发布标签的版本前缀，实际 GitHub 路由仍使用原标签。
+func displayVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) > 1 && (v[0] == 'v' || v[0] == 'V') && v[1] >= '0' && v[1] <= '9' {
+		return v[1:]
+	}
+	return v
+}
+
+var notesVersionPrefix = regexp.MustCompile(`(^|[^a-zA-Z0-9_./-])[vV]([0-9]+\.[0-9]+\.[0-9]+)`)
+
+// 更新说明中的可见版本号使用数字格式，并保留比较、下载 URL 里的标签。
+func displayReleaseNotes(notes string) string {
+	return notesVersionPrefix.ReplaceAllString(notes, `${1}${2}`)
+}
+
+// verNums 把版本号解析成 [1,2,3]（无法解析的段按 0 处理）。
 func verNums(v string) [3]int {
 	var out [3]int
-	for i, part := range strings.SplitN(strings.TrimPrefix(strings.TrimSpace(v), "v"), ".", 3) {
+	for i, part := range strings.SplitN(displayVersion(v), ".", 3) {
 		if i > 2 {
 			break
 		}
@@ -87,17 +104,16 @@ func verGreater(a, b string) bool {
 	return false
 }
 
-// curVersion 统一成带单个 v 前缀的当前版本号
 func curVersion() string {
-	return "v" + strings.TrimPrefix(version, "v")
+	return displayVersion(version)
 }
 
-// isReleaseVersion 当前版本是否为正式发布版本（形如 v1.2.3）。
+// isReleaseVersion 当前版本是否为正式发布版本（形如 1.2.3）。
 // 容器镜像/自构建常注入 "docker"、"dev" 这类非数字版本号，verNums 会解析成 [0,0,0]，
 // 导致任何 Release 都被判定为「有更新」，并诱导用户在容器里替换二进制 + exec 重启。
 // 非发布版本一律视为不可在线更新。
 func isReleaseVersion() bool {
-	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	v := curVersion()
 	if v == "" {
 		return false
 	}
@@ -186,9 +202,9 @@ func versionJSON(forceCheck bool) map[string]any {
 		out["checkError"] = err.Error()
 	} else {
 		out["checkOk"] = true
-		out["latest"] = rel.TagName
+		out["latest"] = displayVersion(rel.TagName)
 		out["hasUpdate"] = isReleaseVersion() && verGreater(rel.TagName, curVersion())
-		out["notes"] = enrichNotes(rel.TagName, rel.Body)
+		out["notes"] = displayReleaseNotes(enrichNotes(rel.TagName, rel.Body))
 		out["releaseUrl"] = rel.HTMLURL
 		out["assetUrl"] = fmt.Sprintf("https://github.com/%s/releases/download/%s/%s",
 			updateRepo, rel.TagName, assetName())
@@ -199,11 +215,11 @@ func versionJSON(forceCheck bool) map[string]any {
 	// 而内置清单不依赖服务器能连上 GitHub
 	out["releaseVersion"] = isReleaseVersion()
 	if notes := builtinChangelog(); notes != "" {
-		out["currentNotes"] = notes
+		out["currentNotes"] = displayReleaseNotes(notes)
 		out["currentNotesSource"] = "builtin"
 	} else if isReleaseVersion() {
-		if notes, err := releaseNotesOf(curVersion()); err == nil {
-			out["currentNotes"] = notes
+		if notes, err := releaseNotesOf(strings.TrimSpace(version)); err == nil {
+			out["currentNotes"] = displayReleaseNotes(notes)
 		}
 	}
 	return out
@@ -219,17 +235,20 @@ func releaseNotesOf(tag string) (string, error) {
 		return v, nil
 	}
 	notesMu.Unlock() // HTTP 在锁外（同 checkLatestRelease），并发查询不串行阻塞
-	var rel ghRelease
-	if err := ghGetJSON(fmt.Sprintf("%s/repos/%s/releases/tags/%s",
-		githubAPIBase, updateRepo, url.PathEscape(tag)), &rel); err != nil {
+	rel, err := getReleaseByTag(tag)
+	if err != nil {
 		return "", err
 	}
-	notes := enrichNotes(tag, rel.Body)
+	notes := enrichNotes(rel.TagName, rel.Body)
 	notesMu.Lock()
 	notesCache[tag] = notes
 	notesMu.Unlock()
 	return notes, nil
 }
+
+type githubStatusError int
+
+func (e githubStatusError) Error() string { return fmt.Sprintf("GitHub API 返回 %d", e) }
 
 // ghGetJSON 带超时与 Accept 头的 GitHub API GET（服务端代理，规避浏览器跨域）
 func ghGetJSON(apiURL string, v any) error {
@@ -244,8 +263,8 @@ func ghGetJSON(apiURL string, v any) error {
 		return fmt.Errorf("无法连接 GitHub: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("GitHub API 返回 %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK {
+		return githubStatusError(resp.StatusCode)
 	}
 	return json.NewDecoder(resp.Body).Decode(v)
 }
@@ -620,18 +639,34 @@ func scheduleRestart(epoch int64) {
 	}()
 }
 
-// getReleaseByTag 查询指定 tag 的 Release（用于「更新到指定版本」）
+// getReleaseByTag 优先按请求的标签查找。数字版本允许回查旧标签。
 func getReleaseByTag(tag string) (*ghRelease, error) {
-	var rel ghRelease
-	err := ghGetJSON(fmt.Sprintf("%s/repos/%s/releases/tags/%s",
-		githubAPIBase, updateRepo, url.PathEscape(tag)), &rel)
-	if err != nil {
-		return nil, err
+	candidates := []string{tag}
+	v := displayVersion(tag)
+	if v != "" && v[0] >= '0' && v[0] <= '9' {
+		if v != tag {
+			candidates = append(candidates, v)
+		}
+		if legacy := "v" + v; legacy != tag {
+			candidates = append(candidates, legacy)
+		}
 	}
-	if rel.TagName == "" {
-		return nil, errors.New("未找到该版本的 Release: " + tag)
+	for _, candidate := range candidates {
+		var rel ghRelease
+		err := ghGetJSON(fmt.Sprintf("%s/repos/%s/releases/tags/%s",
+			githubAPIBase, updateRepo, url.PathEscape(candidate)), &rel)
+		if errors.Is(err, githubStatusError(http.StatusNotFound)) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if rel.TagName != candidate {
+			return nil, errors.New("服务端返回的版本与请求不一致")
+		}
+		return &rel, nil
 	}
-	return &rel, nil
+	return nil, errors.New("未找到该版本的 Release: " + v)
 }
 
 // updateHTTPClient 元数据与校验文件的请求都用它；
@@ -677,7 +712,7 @@ func releaseDigestMatches(tag, asset, path string) (ok bool, checked bool) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("[更新] Release %s 没有 SHA256SUMS（HTTP %d），本次不做完整性校验", tag, resp.StatusCode)
+		log.Printf("[更新] Release %s 没有 SHA256SUMS（HTTP %d），本次不做完整性校验", displayVersion(tag), resp.StatusCode)
 		return true, false
 	}
 	want := ""
@@ -755,11 +790,6 @@ func runSelfUpdate(epoch int64, target string) {
 		setUpd("error", "版本标签不合法，已取消")
 		return
 	}
-	if target != "" && rel.TagName != target {
-		// API 返回了别的 tag（大小写或跳转），不能拿它去拼下载地址
-		setUpd("error", "服务端返回的版本与请求不一致，已取消")
-		return
-	}
 	// 指定版本允许平级重装与回退（旧版本往往才是用户想要的版本），
 	// 只有「更新到最新」时才要求版本号必须递增
 	if target == "" && !verGreater(rel.TagName, curVersion()) {
@@ -811,7 +841,7 @@ func runSelfUpdate(epoch int64, target string) {
 		setUpd("error", "替换失败: "+err.Error())
 		return
 	}
-	setUpd("restarting", "已更新到 "+rel.TagName+"，服务重启中…")
+	setUpd("restarting", "已更新到 "+displayVersion(rel.TagName)+"，服务重启中…")
 	armed = true
 	scheduleRestart(epoch)
 }

@@ -313,7 +313,6 @@ func main() {
 
 	addr := fmt.Sprintf("%s:%d", flagHost, flagPort)
 	fmt.Println("============================================")
-	// CI 注入的 version 形如 "v1.0.0"，本地构建为 "1.0.0"，统一成单个 v 前缀
 	fmt.Printf("  文件服务 %s 已启动\n", curVersion())
 	fmt.Printf("  版本详情:   commit %s · 构建于 %s\n", commit, buildTime)
 	fmt.Printf("  监听地址:   %s\n", addr)

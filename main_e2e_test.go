@@ -1520,3 +1520,50 @@ func TestCheckLatestReleaseCachesFailure(t *testing.T) {
 		t.Fatalf("成功后应清掉失败记录，实际 %q", cachedErr)
 	}
 }
+
+func TestVersionDisplayAndLegacyReleaseTags(t *testing.T) {
+	const legacyNotes = "## v1.9.2\n查看 https://example.com/releases/tag/v1.9.2"
+	testRepo := "/repos/" + updateRepo
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case testRepo + "/releases/latest", testRepo + "/releases/tags/v1.9.2":
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "v1.9.2", Body: legacyNotes})
+		case testRepo + "/releases/tags/1.10.0":
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "1.10.0", Body: "## 1.10.0"})
+		case testRepo + "/releases/tags/8.8.8":
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "1.10.0"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	oldBase, oldVersion, oldBuiltNotes := githubAPIBase, version, changelogB64
+	githubAPIBase, version, changelogB64 = server.URL, "V1.9.2", ""
+	t.Cleanup(func() {
+		githubAPIBase, version, changelogB64 = oldBase, oldVersion, oldBuiltNotes
+		updMu.Lock()
+		updCache, updErr, updCheckedAt = ghRelease{}, "", 0
+		updMu.Unlock()
+		notesMu.Lock()
+		delete(notesCache, "V1.9.2")
+		notesMu.Unlock()
+	})
+	info := versionJSON(true)
+	if info["version"] != "1.9.2" || info["latest"] != "1.9.2" || info["hasUpdate"] != false {
+		t.Fatalf("版本应以数字显示: %#v", info)
+	}
+	if info["notes"] != "## 1.9.2\n查看 https://example.com/releases/tag/v1.9.2" || info["currentNotes"] != info["notes"] {
+		t.Fatalf("版本说明或历史链接有误: %#v", info)
+	}
+	if asset, _ := info["assetUrl"].(string); !strings.Contains(asset, "/download/v1.9.2/") {
+		t.Fatalf("历史下载应使用真实标签: %q", asset)
+	}
+	for input, want := range map[string]string{"1.9.2": "v1.9.2", "1.10.0": "1.10.0", "v1.10.0": "1.10.0"} {
+		if rel, err := getReleaseByTag(input); err != nil || rel.TagName != want {
+			t.Fatalf("解析标签 %s 失败: %v, %v", input, rel, err)
+		}
+	}
+	if _, err := getReleaseByTag("8.8.8"); err == nil {
+		t.Fatal("应拒绝上游返回其他版本")
+	}
+}

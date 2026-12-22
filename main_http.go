@@ -273,7 +273,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			To string `json:"to"` // 可选：指定目标版本（如 v1.0.4），空 = 最新
+			To string `json:"to"` // 可选：指定目标版本（如 1.10.0），空 = 最新
 		}
 		if err := decodeStrict(w, r, &body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": "请求参数错误: " + err.Error()})

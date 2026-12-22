@@ -1,9 +1,9 @@
 name: Build Release
 
-# 推送 tag（如 v1.0.0）即自动交叉编译各平台单文件可执行程序并创建 Release
+# 推送数字版本标签（如 1.10.0）即自动构建并发布。
 on:
   push:
-    tags: ["v*"]
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
   workflow_dispatch:
 
 jobs:
@@ -47,11 +47,13 @@ jobs:
           # 单条最多 12 行。此前只注入标题，提交正文里的详细修复清单全部丢失。
           # 注意：python 脚本经 heredoc 写盘再执行 —— -c '...' 的零缩进行会截断 YAML 块
           cat > /tmp/fmt_changelog.py <<'PYEOF'
-          import sys
+          import re, sys
+          def display(text):
+              return re.sub(r"(?<![a-zA-Z0-9_./-])[vV](?=[0-9]+\.[0-9]+\.[0-9]+)", "", text)
           out = []
           for blk in sys.stdin.read().split("\x00"):
               lines = blk.replace("\r", "").split("\n")
-              subject = lines[0].strip()
+              subject = display(lines[0].strip())
               if not subject:
                   continue
               out.append("- " + subject)
@@ -63,7 +65,7 @@ jobs:
                   if shown >= 12:
                       out.append("  …")
                       break
-                  out.append("  " + t)
+                  out.append("  " + display(t))
                   shown += 1
           print("\n".join(out))
           PYEOF
@@ -82,9 +84,9 @@ jobs:
           # 没有上一个 tag（仓库首个发布）时退化为「全部提交」，
           # 否则程序内更新日志会是空的，只能看到 GitHub 自动生成的 Full Changelog 链接
           CHANGELOG_B64=""
-          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -1 || true)
+          PREV_TAG=$(git describe --tags --abbrev=0 --match '[0-9]*' --match 'v[0-9]*' --match 'V[0-9]*' HEAD^ 2>/dev/null || true)
           if [ -n "${PREV_TAG}" ]; then
-            HEADER="本次更新（${PREV_TAG} → ${GITHUB_REF_NAME}）的提交："
+            HEADER="本次更新（${PREV_TAG#[vV]} → ${GITHUB_REF_NAME}）的提交："
             CHANGELOG=$(format_changelog "${PREV_TAG}..${GITHUB_REF_NAME}" | head -100)
           else
             HEADER="本次发布（${GITHUB_REF_NAME}）包含的提交："
@@ -123,11 +125,13 @@ jobs:
       - name: 生成 Release 说明（含提交正文）
         run: |
           cat > /tmp/fmt_changelog.py <<'PYEOF'
-          import sys
+          import re, sys
+          def display(text):
+              return re.sub(r"(?<![a-zA-Z0-9_./-])[vV](?=[0-9]+\.[0-9]+\.[0-9]+)", "", text)
           out = []
           for blk in sys.stdin.read().split("\x00"):
               lines = blk.replace("\r", "").split("\n")
-              subject = lines[0].strip()
+              subject = display(lines[0].strip())
               if not subject:
                   continue
               out.append("- " + subject)
@@ -139,13 +143,13 @@ jobs:
                   if shown >= 12:
                       out.append("  …")
                       break
-                  out.append("  " + t)
+                  out.append("  " + display(t))
                   shown += 1
           print("\n".join(out))
           PYEOF
-          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -1 || true)
+          PREV_TAG=$(git describe --tags --abbrev=0 --match '[0-9]*' --match 'v[0-9]*' --match 'V[0-9]*' HEAD^ 2>/dev/null || true)
           if [ -n "${PREV_TAG}" ]; then
-            HEADER="## 本次更新内容（${PREV_TAG} → ${GITHUB_REF_NAME}）"
+            HEADER="## 本次更新内容（${PREV_TAG#[vV]} → ${GITHUB_REF_NAME}）"
             RANGE="${PREV_TAG}..${GITHUB_REF_NAME}"
             COMPARE="完整变更：https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${GITHUB_REF_NAME}"
           else
@@ -188,6 +192,7 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ github.ref_name }}
           files: |
             dist/fileserver_*
             dist/SHA256SUMS

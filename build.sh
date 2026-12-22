@@ -5,15 +5,15 @@
 #    bash build.sh                      编译全部常用平台
 #    bash build.sh linux/amd64 linux/arm/5
 #    PLATFORMS="linux/arm/5" bash build.sh
-#    VERSION=v1.2.0 bash build.sh
+#    VERSION=1.10.0 bash build.sh
 #  产物输出在 dist-go/
 # =============================================================
 set -euo pipefail
 
 NAME="fileserver"
-# 版本号默认取自最近的 tag：写死 v1.0.0 会让每次本地构建都自称 v1.0.0，
-# 而页面上的「检查更新」拿它和真实 Release 比，永远提示「有新版可更新」
+# 版本号默认取自最近的 tag，兼容历史标签的版本前缀。
 VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null || echo dev)}"
+case "$VERSION" in [vV][0-9]*) VERSION="${VERSION:1}" ;; esac
 OUT="${OUT:-dist-go}"
 GIT_COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

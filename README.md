@@ -66,7 +66,7 @@ Go 实现（零第三方库），前端经 `//go:embed` 编译进二进制，拷
 仓库内置 workflow：每次 push 跑 `go vet` + 编译 + 冒烟测试；打 tag 自动交叉编译 9 个平台并发布 Release。
 
 ```bash
-git tag v1.7.1 && git push origin v1.7.1
+git tag 1.10.0 && git push origin 1.10.0
 ```
 
 产物：`linux_amd64 / linux_arm64 / linux_armv7 / linux_armv5 / linux_386 /
@@ -79,7 +79,7 @@ linux_mipsle / windows_amd64.exe / darwin_amd64 / darwin_arm64`，另附 `SHA256
 ```bash
 bash build.sh                              # 编译全部平台 -> dist-go/（含 SHA256SUMS）
 bash build.sh linux/amd64 linux/arm/5      # 只编译指定平台
-VERSION=v1.7.0 bash build.sh               # 不写则自动取最近的 git tag
+VERSION=1.10.0 bash build.sh               # 不写则自动取最近的 git tag
 ```
 ```
 
@@ -102,7 +102,7 @@ sudo FS_USER=admin bash install-remote.sh  # 正式安装：口令会交互询�
 | --- | --- |
 | 换文件目录 / 端口 | `sudo DIR=/mnt/disk/share PORT=9000 bash install-remote.sh` |
 | Nginx/Caddy 与服务同机 | `sudo FS_PROXY=1 bash install-remote.sh`（反代不在本机时还要给 `FS_TRUSTED_CIDRS`） |
-| 指定版本 | `sudo VERSION=v1.7.0 bash install-remote.sh` |
+| 指定版本 | `sudo VERSION=1.10.0 bash install-remote.sh` |
 | 升级到最新版 | 重跑安装即可（自动继承已有配置与口令；旧二进制会留 `.bak` 备份，起不来自动回滚） |
 | 卸载 | `sudo bash install-remote.sh --uninstall`（保留文件与分享记录，但会删掉写着口令的 `/etc/fileserver.env`） |
 
@@ -130,7 +130,7 @@ docker compose up -d      # 多阶段构建，数据落在 ./files 与 ./data
 
 `docker-compose.yml` 默认只监听 `127.0.0.1:16666`，由 Nginx/Caddy 反代后对外。
 `AUTH_PASS` 未设置时 compose 会直接报错退出 —— 仓库里写过的示例口令等于给别人
-留了一把开管理端的钥匙（v1.6.0 起这一个口令就是整个后台与「一键更新」的凭据）。
+留了一把开管理端的钥匙（1.6.0 起这一个口令就是整个后台与「一键更新」的凭据）。
 容器内以 uid 1000 运行；若宿主机上的 `./files`、`./data` 不属这个 uid 导致写不进去，
 在 compose 里加一行 `user: "1000:1000"`（或你自己的 uid）覆盖。
 本仓库不发布容器镜像，请自行 `docker build -t fileserver:local .`。
@@ -222,10 +222,10 @@ Salt Player / foobar2000 / 常规移动端文件管理器均可正常使用。�
 - 删除进入回收站（`<根目录>/.trash/`），保留期内可在「回收站」页恢复；彻底删除后不可恢复。
 - 大目录：列表按页拉取（每页 500 项）+ 前端虚拟滚动，仅渲染可见行；排序/类型/大小筛选由服务端在分页前完成。
 - 超过 `MAX_UPLOAD_MB` 的文件会立即中断并删除半成品，返回 413。
-- Docker 构建可传 `--build-arg VERSION=v1.2.3` 注入版本号；未注入时版本为 `dev`（非发布版本），网页会禁用一键更新（容器内应重新构建镜像，而非替换二进制）。
+- Docker 构建可传 `--build-arg VERSION=1.10.0` 注入版本号；未注入时版本为 `dev`（非发布版本），网页会禁用一键更新（容器内应重新构建镜像，而非替换二进制）。
 - 反向代理：开启 `TRUST_PROXY=1` 后，**只有直连来源是环回（同机反代）或 `TRUSTED_PROXIES` 里显式列出的网段**才采信 `X-Real-IP` / `X-Forwarded-For`。内网地址段本身不代表可信 —— 端口被直接发布时来源 IP 常常就是 docker 网桥，旧判据会让客户端自己声明 IP，从而绕过按 IP 记账的登录封禁。
-- **v1.8.0 起 `TRUST_PROXY` 默认关闭**，且不再默认信任内网来源；反代不在同一台机器时，升级后必须补 `TRUSTED_PROXIES=<代理网段 CIDR>`，否则登录封禁会记在代理 IP 上、访问日志与 IP 归属地也全是代理地址。
-- **文件夹分享的行为变更（v1.9.0）**：打开目录链接不再是「立即下整个 zip」，而是目录列表 + 按需取单个文件。计次语义：默认每取用一个文件计一次（`maxDownloads` 依然有效），列表浏览本身不计；勾选「作为静态网页发布」后浏览与子资源一律不计次，只有显式 `?dl=1` 计次。整包 zip 仍在，地址是 `<目录链接>?dl=1`。
+- **1.8.0 起 `TRUST_PROXY` 默认关闭**，且不再默认信任内网来源；反代不在同一台机器时，升级后必须补 `TRUSTED_PROXIES=<代理网段 CIDR>`，否则登录封禁会记在代理 IP 上、访问日志与 IP 归属地也全是代理地址。
+- **文件夹分享的行为变更（1.9.0）**：打开目录链接不再是「立即下整个 zip」，而是目录列表 + 按需取单个文件。计次语义：默认每取用一个文件计一次（`maxDownloads` 依然有效），列表浏览本身不计；勾选「作为静态网页发布」后浏览与子资源一律不计次，只有显式 `?dl=1` 计次。整包 zip 仍在，地址是 `<目录链接>?dl=1`。
 - 目录分享的**预览**（`?inline=1`）不计下载次数，但按「一个文件长度 + 8MB 余量」给每个文件单独记额度：反复用它回捞整份文件会被 429，限次链接不能靠预览白嫖。可预览的类型只有图片/音视频/PDF/纯文本；**HTML 与 SVG 在非站点目录里一律拒绝内联渲染**（那会在本站源上执行脚本、带着访问者的管理会话去调 `/api`），确实要当网页发就勾选「作为静态网页发布」。
 - 静态网页发布是**把该目录当作与本站同源的页面渲染**：页面里的脚本在同一 origin 下运行、可以访问 `/api`。因此只放自己写的 HTML，不要用它托管不可信来源的网页。（发布的页面仍受链接的有效期/密码/次数与防盗链约束。）
 - 路径参数均做了根目录越权校验，无法通过 `../` 访问目录以外的文件。

@@ -8,7 +8,7 @@
 #    sudo FS_USER=admin FS_PASS_FILE=/run/secrets/fs bash install-remote.sh
 #    sudo -E FS_USER=admin FS_PASS=123456 bash install-remote.sh # 注意见下
 #    sudo DIR=/mnt/disk/share PORT=9000 bash install-remote.sh   # 自定义目录与端口
-#    sudo VERSION=v1.7.0 bash install-remote.sh                  # 指定版本
+#    sudo VERSION=1.10.0 bash install-remote.sh                 # 指定版本
 #    sudo bash install-remote.sh --dry-run                        # 只看会做什么，不改系统
 #    sudo bash install-remote.sh --uninstall                      # 卸载（删除配置与口令文件）
 #
@@ -134,7 +134,7 @@ if [ -z "$VERSION" ]; then
              "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
              | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/' || true)"
 fi
-[ -n "$VERSION" ] || { echo "取不到最新版本号（服务器无法访问 GitHub？）。可先手动指定：sudo VERSION=v1.7.0 bash $0"; exit 1; }
+[ -n "$VERSION" ] || { echo "取不到最新版本号（服务器无法访问 GitHub？）。可先手动指定：sudo VERSION=1.10.0 bash $0"; exit 1; }
 
 ASSET="fileserver_${TARGET}"
 URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
@@ -142,7 +142,9 @@ URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
 echo "============================================"
 echo "  文件服务 一键部署"
 echo "  仓库:     $REPO"
-echo "  版本:     $VERSION"
+DISPLAY_VERSION="$VERSION"
+case "$VERSION" in [vV][0-9]*) DISPLAY_VERSION="${VERSION:1}" ;; esac
+echo "  版本:     $DISPLAY_VERSION"
 echo "  架构:     $(uname -m) -> $TARGET"
 echo "  下载地址: $URL"
 echo "  端口:     $PORT"

@@ -2550,6 +2550,7 @@ function setStatus(html) {
   if (el) el.innerHTML = html;
 }
 function archStr(r) { return r.goos + '/' + r.goarch + (r.goarm ? 'v' + r.goarm : ''); }
+function displayVersion(v) { return v.trim().replace(/^[vV](?=[0-9])/, ''); }
 
 // loadVersionInfo 拉版本信息并渲染「检查更新」页。
 // force=false 走服务端的缓存（进入视图时用），true 才强制回源（「检查更新」按钮）：
@@ -2729,11 +2730,12 @@ function waitHealthy(expected) {
       const v = await api(BASE + '/api/version');
       if (!v || !v.version) return; // 会话过期/瞬时错误：继续等，不能拿 null 比版本
       clearInterval(healthyTimer); healthyTimer = 0;
-      const ok = !expected || v.version === expected;
+      const current = displayVersion(v.version);
+      const ok = !expected || current === displayVersion(expected);
       setStatus(ok
-        ? `<span class="tag green">更新成功</span> 已更新到 ${esc(v.version)}，页面即将刷新`
-        : `<span class="tag green">服务已恢复</span> 当前版本 ${esc(v.version)}`);
-      toast(ok ? `已成功更新到 ${v.version}` : '服务已恢复');
+        ? `<span class="tag green">更新成功</span> 已更新到 ${esc(current)}，页面即将刷新`
+        : `<span class="tag green">服务已恢复</span> 当前版本 ${esc(current)}`);
+      toast(ok ? `已成功更新到 ${current}` : '服务已恢复');
       setTimeout(() => location.reload(), 1500);
     } catch (e) {
       if (n > 60) { // 2 分钟仍不通
@@ -2833,7 +2835,7 @@ async function loadSessionsList() {
     el.className = 'sess-item';
     el.innerHTML = `
       <div class="sess-main">
-        <div class="sess-line"><span class="sess-ip">${s.ip ? esc(s.ip) : 'IP 未记录（升级到 v1.0.13 之前的旧会话）'}</span>${s.ip ? `<span class="geo-slot" data-ip="${esc(s.ip)}"></span>` : ''}${s.current ? ' <span class="tag blue">当前会话</span>' : ''}</div>
+        <div class="sess-line"><span class="sess-ip">${s.ip ? esc(s.ip) : 'IP 未记录（1.0.13 之前的旧会话）'}</span>${s.ip ? `<span class="geo-slot" data-ip="${esc(s.ip)}"></span>` : ''}${s.current ? ' <span class="tag blue">当前会话</span>' : ''}</div>
         <div class="sess-meta">登录于 ${fmtTime(s.createdAt)} · 过期于 ${fmtTime(s.expiresAt)}${s.ip ? '' : ' · 退出登录后重新登录即可记录 IP'}</div>
       </div>`;
     const right = document.createElement('div');
