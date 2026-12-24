@@ -187,11 +187,7 @@ jobs:
       - name: 生成 SHA256SUMS
         run: |
           cd dist
-          # 发布同一二进制的旧文件名，让已安装版本仍能直接自更新。
-          for asset in filehub_*; do
-            cp "$asset" "fileserver_${asset#filehub_}"
-          done
-          sha256sum filehub_* fileserver_* > SHA256SUMS
+          sha256sum filehub_* > SHA256SUMS
           cat SHA256SUMS
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -199,7 +195,6 @@ jobs:
           name: ${{ github.ref_name }}
           files: |
             dist/filehub_*
-            dist/fileserver_*
             dist/SHA256SUMS
           body_path: body.md
           # 关闭自动生成：直接 push 仓库生成的只有一行 Full Changelog，

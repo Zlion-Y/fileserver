@@ -1523,13 +1523,13 @@ func TestCheckLatestReleaseCachesFailure(t *testing.T) {
 
 func TestVersionDisplayAndLegacyReleaseTags(t *testing.T) {
 	const legacyNotes = "## v1.9.2\n查看 https://example.com/releases/tag/v1.9.2"
-	legacyAsset := "fileserver_" + strings.TrimPrefix(assetName(), "filehub_")
 	testRepo := "/repos/" + updateRepo
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case testRepo + "/releases/latest", testRepo + "/releases/tags/v1.9.2":
-			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v1.9.2", "body": legacyNotes,
-				"assets": []map[string]string{{"name": legacyAsset}}})
+		case testRepo + "/releases/tags/v1.9.2":
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "v1.9.2", Body: legacyNotes})
+		case testRepo + "/releases/latest":
+			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "1.10.1", Body: "## 1.10.1"})
 		case testRepo + "/releases/tags/1.10.0":
 			_ = json.NewEncoder(w).Encode(ghRelease{TagName: "1.10.0", Body: "## 1.10.0"})
 		case testRepo + "/releases/tags/8.8.8":
@@ -1551,14 +1551,14 @@ func TestVersionDisplayAndLegacyReleaseTags(t *testing.T) {
 		notesMu.Unlock()
 	})
 	info := versionJSON(true)
-	if info["version"] != "1.9.2" || info["latest"] != "1.9.2" || info["hasUpdate"] != false {
+	if info["version"] != "1.9.2" || info["latest"] != "1.10.1" || info["hasUpdate"] != true {
 		t.Fatalf("版本应以数字显示: %#v", info)
 	}
-	if info["notes"] != "## 1.9.2\n查看 https://example.com/releases/tag/v1.9.2" || info["currentNotes"] != info["notes"] {
+	if info["notes"] != "## 1.10.1" || info["currentNotes"] != "## 1.9.2\n查看 https://example.com/releases/tag/v1.9.2" {
 		t.Fatalf("版本说明或历史链接有误: %#v", info)
 	}
-	if asset, _ := info["assetUrl"].(string); !strings.HasSuffix(asset, "/download/v1.9.2/"+legacyAsset) || info["asset"] != legacyAsset {
-		t.Fatalf("历史下载应使用真实标签: %q", asset)
+	if asset, _ := info["assetUrl"].(string); !strings.HasSuffix(asset, "/download/1.10.1/"+assetName()) {
+		t.Fatalf("新版下载应使用 FileHub 发布包: %q", asset)
 	}
 	for input, want := range map[string]string{"1.9.2": "v1.9.2", "1.10.0": "1.10.0", "v1.10.0": "1.10.0"} {
 		if rel, err := getReleaseByTag(input); err != nil || rel.TagName != want {

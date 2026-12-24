@@ -120,7 +120,7 @@ sudo AUTH_USER=admin AUTH_PASS=你的密码 /usr/local/bin/filehub \
 `--data-dir` 必须落在持久目录，分享记录存在里面的 `shares.json`。
 口令走 `AUTH_PASS` 环境变量而不是 `--pass`，理由同上面那条警告。
 
-已有旧版 systemd 安装时，重跑脚本会沿用原服务、配置和数据路径。新安装使用 `filehub.service`、`/etc/filehub.env` 和 `/var/lib/filehub`。
+systemd 服务为 `filehub.service`，默认数据目录为 `/var/lib/filehub`。
 
 ## Docker
 
@@ -135,7 +135,6 @@ docker compose up -d      # 多阶段构建，数据落在 ./files 与 ./data
 容器内以 uid 1000 运行；若宿主机上的 `./files`、`./data` 不属这个 uid 导致写不进去，
 在 compose 里加一行 `user: "1000:1000"`（或你自己的 uid）覆盖。
 本仓库不发布容器镜像，可用 `docker build -t filehub:local .` 构建。
-从旧版 Compose 升级时，先停止原容器（`docker stop fileserver`），再在原目录启动新版，继续使用同一份 `./files` 和 `./data`。
 
 ## 手动 systemd + Nginx
 

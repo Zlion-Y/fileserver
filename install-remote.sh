@@ -59,12 +59,7 @@ done
 [ "$(id -u)" = "0" ] || { echo "请用 root 执行：sudo bash $0"; exit 1; }
 [ "$(uname -s)" = "Linux" ] || { echo "仅支持 Linux 服务器（本机是 $(uname -s)）"; exit 1; }
 
-# 新装使用 FileHub 名称。保留已有服务路径，避免覆盖原配置或并行启动两个服务。
 SERVICE_NAME=filehub
-if [ ! -f /etc/systemd/system/filehub.service ] && [ ! -f /etc/filehub.env ] &&
-   { [ -f /etc/systemd/system/fileserver.service ] || [ -f /etc/fileserver.env ]; }; then
-  SERVICE_NAME=fileserver
-fi
 BIN="/usr/local/bin/$SERVICE_NAME"
 SERVICE="/etc/systemd/system/$SERVICE_NAME.service"
 ENVFILE="${ENVFILE:-/etc/$SERVICE_NAME.env}"
@@ -146,13 +141,6 @@ fi
 [ -n "$VERSION" ] || { echo "取不到最新版本号（服务器无法访问 GitHub？）。可先手动指定：sudo VERSION=1.10.1 bash $0"; exit 1; }
 
 ASSET="filehub_${TARGET}"
-# 1.10.0 及以前的发布包仍使用原名。
-VERSION_NUMBER="${VERSION#[vV]}"
-if [[ "$VERSION_NUMBER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] &&
-   (( 10#${BASH_REMATCH[1]} < 1 || (10#${BASH_REMATCH[1]} == 1 &&
-      (10#${BASH_REMATCH[2]} < 10 || (10#${BASH_REMATCH[2]} == 10 && 10#${BASH_REMATCH[3]} == 0))) )); then
-  ASSET="fileserver_${TARGET}"
-fi
 URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
 
 echo "============================================"
@@ -234,7 +222,7 @@ else
   echo "提示：该版本没有 SHA256SUMS，跳过完整性校验。"
 fi
 
-# 已运行的旧服务先停下，再确认目标端口没有被其他进程占用。
+# 已运行的 FileHub 服务先停下，再确认目标端口没有被其他进程占用。
 WAS_ACTIVE=0
 if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
   systemctl stop "$SERVICE_NAME"

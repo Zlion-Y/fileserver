@@ -47,9 +47,6 @@ type ghRelease struct {
 	TagName string `json:"tag_name"`
 	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
-	Assets  []struct {
-		Name string `json:"name"`
-	} `json:"assets"`
 }
 
 // githubAPIBase GitHub REST API 根地址。做成变量只是为了让「检查失败也缓存」
@@ -209,10 +206,8 @@ func versionJSON(forceCheck bool) map[string]any {
 		out["hasUpdate"] = isReleaseVersion() && verGreater(rel.TagName, curVersion())
 		out["notes"] = displayReleaseNotes(enrichNotes(rel.TagName, rel.Body))
 		out["releaseUrl"] = rel.HTMLURL
-		asset := rel.assetName()
-		out["asset"] = asset
 		out["assetUrl"] = fmt.Sprintf("https://github.com/%s/releases/download/%s/%s",
-			updateRepo, rel.TagName, asset)
+			updateRepo, rel.TagName, assetName())
 	}
 	// 当前版本的更新说明：优先用构建时注入的 changelog（离线可用、且是权威的
 	// 提交清单）；未注入（本地 go build / docker）时退回 GitHub API 查 Release body。
@@ -450,23 +445,6 @@ func assetName() string {
 	return name
 }
 
-// 公布新旧两种文件名时优先用 FileHub，回退到历史版本时使用其原文件名。
-func (rel *ghRelease) assetName() string {
-	name := assetName()
-	legacy := "fileserver_" + strings.TrimPrefix(name, "filehub_")
-	for _, asset := range rel.Assets {
-		if asset.Name == name {
-			return name
-		}
-	}
-	for _, asset := range rel.Assets {
-		if asset.Name == legacy {
-			return legacy
-		}
-	}
-	return name
-}
-
 // goarmBuild 编译时由 build.sh 通过 -ldflags "-X main.goarmBuild=7" 注入。
 // 注意：GOARM 不是 runtime 包的公开 API（公开的只有 GOOS/GOARCH/GOROOT），
 // 任何平台都无法直接引用 runtime.GOARM，只能走构建期注入。
@@ -622,11 +600,7 @@ func scheduleRestart(epoch int64) {
 		time.Sleep(1500 * time.Millisecond)
 		if runtime.GOOS != "windows" {
 			if os.Getenv("INVOCATION_ID") != "" { // systemd 服务内
-				unit := "filehub.service"
-				if exe, err := os.Executable(); err == nil && filepath.Base(strings.TrimSuffix(exe, " (deleted)")) == "fileserver" {
-					unit = "fileserver.service"
-				}
-				if err := exec.Command("systemctl", "restart", unit).Run(); err == nil {
+				if err := exec.Command("systemctl", "restart", "filehub.service").Run(); err == nil {
 					return // restart 会终止本进程，不会走到 return 之后
 				}
 			}
@@ -822,7 +796,7 @@ func runSelfUpdate(epoch int64, target string) {
 		setUpd("idle", "已是最新版本 "+curVersion())
 		return
 	}
-	asset := rel.assetName()
+	asset := assetName()
 	dlURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", updateRepo, rel.TagName, asset)
 	exe, err := os.Executable()
 	if err != nil {
