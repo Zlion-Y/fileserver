@@ -272,7 +272,7 @@ func parseTrustedProxies(v string) []*net.IPNet {
 //
 // X-Forwarded-For 可被任意客户端伪造，采信判据必须是「配置过的代理」而不是「内网地址」。
 // 旧判据是「对端属于内网就算可信」，而这四个出厂默认都开着 TRUST_PROXY
-// （Dockerfile / docker-compose.yml / deploy/fileserver.service / install-remote.sh）。
+// （Dockerfile / docker-compose.yml / deploy/filehub.service / install-remote.sh）。
 // docker 用 userland proxy 发布端口时，直连来源就是网桥网关 172.17.0.1（属 private），
 // 于是"直接暴露公网 + 没架反代"这个官方 compose 场景里 X-Real-IP 完全由客户端给：
 // 按 IP 记账的封禁可以无限轮换假 IP，也能拿任意受害者 IP 当封禁键做定向锁定 DoS。
@@ -538,7 +538,7 @@ func checkAuth(w http.ResponseWriter, r *http.Request) bool {
 		ip := clientIP(r)
 		if ms := banRemaining(realmDav, ip); ms > 0 {
 			w.Header().Set("Retry-After", strconv.FormatInt(ms/1000+1, 10))
-			w.Header().Set("WWW-Authenticate", `Basic realm="fileserver", charset="UTF-8"`)
+			w.Header().Set("WWW-Authenticate", `Basic realm="FileHub", charset="UTF-8"`)
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
 				"error": fmt.Sprintf("失败次数过多，该 IP 已被临时封禁，请 %d 分钟后再试", ms/60000+1),
 			})
@@ -556,7 +556,7 @@ func checkAuth(w http.ResponseWriter, r *http.Request) bool {
 		if hasBasic {
 			recordAuthFail(realmDav, ip)
 		}
-		w.Header().Set("WWW-Authenticate", `Basic realm="fileserver", charset="UTF-8"`)
+		w.Header().Set("WWW-Authenticate", `Basic realm="FileHub", charset="UTF-8"`)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "WebDAV 需要登录（用户名/密码同管理端）"})
 		return false
 	}

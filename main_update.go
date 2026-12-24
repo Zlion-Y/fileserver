@@ -47,6 +47,9 @@ type ghRelease struct {
 	TagName string `json:"tag_name"`
 	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
+	Assets  []struct {
+		Name string `json:"name"`
+	} `json:"assets"`
 }
 
 // githubAPIBase GitHub REST API 根地址。做成变量只是为了让「检查失败也缓存」
@@ -206,8 +209,10 @@ func versionJSON(forceCheck bool) map[string]any {
 		out["hasUpdate"] = isReleaseVersion() && verGreater(rel.TagName, curVersion())
 		out["notes"] = displayReleaseNotes(enrichNotes(rel.TagName, rel.Body))
 		out["releaseUrl"] = rel.HTMLURL
+		asset := rel.assetName()
+		out["asset"] = asset
 		out["assetUrl"] = fmt.Sprintf("https://github.com/%s/releases/download/%s/%s",
-			updateRepo, rel.TagName, assetName())
+			updateRepo, rel.TagName, asset)
 	}
 	// 当前版本的更新说明：优先用构建时注入的 changelog（离线可用、且是权威的
 	// 提交清单）；未注入（本地 go build / docker）时退回 GitHub API 查 Release body。
@@ -431,7 +436,7 @@ var errUpdateCancelled = errors.New("更新已取消")
 
 // assetName 依据当前运行平台映射 Release 产物名（与 build.sh 命名一致）
 func assetName() string {
-	name := "fileserver_" + runtime.GOOS + "_" + runtime.GOARCH
+	name := "filehub_" + runtime.GOOS + "_" + runtime.GOARCH
 	switch {
 	case runtime.GOOS == "windows":
 		name += ".exe"
@@ -441,6 +446,23 @@ func assetName() string {
 			v = "5" // 手动 go build 未注入时按 Go 工具链默认 GOARM 命名
 		}
 		name += "v" + v
+	}
+	return name
+}
+
+// 公布新旧两种文件名时优先用 FileHub，回退到历史版本时使用其原文件名。
+func (rel *ghRelease) assetName() string {
+	name := assetName()
+	legacy := "fileserver_" + strings.TrimPrefix(name, "filehub_")
+	for _, asset := range rel.Assets {
+		if asset.Name == name {
+			return name
+		}
+	}
+	for _, asset := range rel.Assets {
+		if asset.Name == legacy {
+			return legacy
+		}
 	}
 	return name
 }
@@ -600,7 +622,11 @@ func scheduleRestart(epoch int64) {
 		time.Sleep(1500 * time.Millisecond)
 		if runtime.GOOS != "windows" {
 			if os.Getenv("INVOCATION_ID") != "" { // systemd 服务内
-				if err := exec.Command("systemctl", "restart", "fileserver").Run(); err == nil {
+				unit := "filehub.service"
+				if exe, err := os.Executable(); err == nil && filepath.Base(strings.TrimSuffix(exe, " (deleted)")) == "fileserver" {
+					unit = "fileserver.service"
+				}
+				if err := exec.Command("systemctl", "restart", unit).Run(); err == nil {
 					return // restart 会终止本进程，不会走到 return 之后
 				}
 			}
@@ -796,7 +822,7 @@ func runSelfUpdate(epoch int64, target string) {
 		setUpd("idle", "已是最新版本 "+curVersion())
 		return
 	}
-	asset := assetName()
+	asset := rel.assetName()
 	dlURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", updateRepo, rel.TagName, asset)
 	exe, err := os.Executable()
 	if err != nil {

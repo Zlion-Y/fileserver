@@ -1,21 +1,21 @@
 [Unit]
-Description=Self-hosted File Server
+Description=FileHub · Self-hosted file server
 After=network.target
 
 [Service]
 Type=simple
 # 用专用非特权账号运行（install-remote.sh 会自动创建这个账号；手工套用时先执行）：
-#   useradd --system --home-dir /opt/fileserver/data --shell /usr/sbin/nologin fileserver
-#   mkdir -p /data/files /opt/fileserver/data && chown -R fileserver:fileserver /data/files /opt/fileserver/data
-# 注意：本服务在页面里「一键更新」时要替换自己的二进制（默认 /usr/local/bin/fileserver），
+#   useradd --system --home-dir /opt/filehub/data --shell /usr/sbin/nologin filehub
+#   mkdir -p /data/files /opt/filehub/data && chown -R filehub:filehub /data/files /opt/filehub/data
+# 注意：本服务在页面里「一键更新」时要替换自己的二进制（默认 /usr/local/bin/filehub），
 #       该目录必须对这个账号可写，否则更新会报「替换失败」
-User=fileserver
-Group=fileserver
-WorkingDirectory=/opt/fileserver
+User=filehub
+Group=filehub
+WorkingDirectory=/opt/filehub
 Environment=PORT=16666
 Environment=HOST=0.0.0.0
 Environment=ROOT_DIR=/data/files
-Environment=DATA_DIR=/opt/fileserver/data
+Environment=DATA_DIR=/opt/filehub/data
 # 采信 X-Forwarded-*/X-Real-IP：只在本机跑 Nginx/Caddy 反代时才设 1
 # （环回来源默认可信）。端口直接对外时务必设 0，否则客户端能自己声明来源 IP，
 # 按 IP 记账的登录封禁与访问日志都会失真。反代不在同一台机器时，
@@ -33,7 +33,7 @@ Environment=MAX_UPLOAD_MB=0
 Environment=LOG=1
 # 不要在这里重复写 --port/--dir/--data-dir/--trust-proxy：显式 flag 永远压过
 # Environment，用户改上面的 PORT/ROOT_DIR 会变成静默无效
-ExecStart=/usr/local/bin/fileserver
+ExecStart=/usr/local/bin/filehub
 Restart=always
 RestartSec=3
 StandardOutput=journal

@@ -10,7 +10,7 @@
 # =============================================================
 set -euo pipefail
 
-NAME="fileserver"
+NAME="filehub"
 # 版本号默认取自最近的 tag，兼容历史标签的版本前缀。
 VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null || echo dev)}"
 case "$VERSION" in [vV][0-9]*) VERSION="${VERSION:1}" ;; esac
@@ -103,7 +103,6 @@ echo "产物目录: $OUT"
 ( cd "$OUT" && sha256sum "${built[@]}" > SHA256SUMS && echo "已生成 $OUT/SHA256SUMS" )
 echo
 echo "运行示例（Linux 服务器）:"
-echo "  scp $OUT/${NAME}_linux_amd64 root@server:/usr/local/bin/fileserver"
-echo "  ssh root@server 'chmod +x /usr/local/bin/fileserver && fileserver --port 16666 --dir /data/files --user admin'"
-echo "  # 口令不要用 --pass 传（会出现在 ps 里）：改用环境变量 AUTH_PASS，"
-echo "  #   或在 systemd/环境文件里给；--user/--pass 只是为了临时试跑"
+echo "  scp $OUT/${NAME}_linux_amd64 root@server:/usr/local/bin/filehub"
+echo "  ssh root@server 'chmod +x /usr/local/bin/filehub && filehub --host 127.0.0.1 --port 16666 --dir /data/files'"
+echo "  # 公网部署请在 systemd 环境文件中成对设置 AUTH_USER 与 AUTH_PASS。"

@@ -42,7 +42,7 @@ var (
 
 // 注意：必须是 var 而非 const，否则 -ldflags "-X main.version=..." 注入不会生效
 var (
-	version   = "1.10.0"
+	version   = "1.10.1"
 	commit    = "unknown" // 构建时由 -ldflags 注入
 	buildTime = "unknown"
 	// changelogB64 当前版本更新日志（base64）。CI 构建时把上一 tag 到本 tag 的
@@ -52,7 +52,7 @@ var (
 )
 
 const (
-	updateRepo     = "Zlion-Y/fileserver"
+	updateRepo     = "Zlion-Y/FileHub"
 	updateCacheTTL = 10 * 60 * 1000 // 检查结果缓存 10 分钟
 	updateFailTTL  = 60 * 1000      // 检查失败（GitHub 不可达等）的缓存：短，避免每次调用都空等一个超时
 	updateTimeout  = 6 * time.Second
@@ -256,7 +256,7 @@ func main() {
 	flag.StringVar(&flagDir, "dir", os.Getenv("ROOT_DIR"), "文件根目录（预设后无需网页配置）")
 	flag.StringVar(&flagDataDir, "data-dir", envStr("DATA_DIR", defaultDataDir()), "配置与分享记录存放目录")
 	flag.StringVar(&flagUser, "user", os.Getenv("AUTH_USER"), "管理端用户名（Basic 认证）")
-	// -pass 的默认值不能在 flag 注册时取 AUTH_PASS：那样 `fileserver -h`
+	// -pass 的默认值不能在 flag 注册时取 AUTH_PASS：那样 `filehub -h`
 	// 会把真实口令原样打印到 stdout（systemd 下进 journal，journal 常可读），
 	// 帮助文本里也会带着生产密码。Parse 之后再补默认值
 	flag.StringVar(&flagPass, "pass", "", "管理端密码（默认取 AUTH_PASS 环境变量，不在 -h 中回显）")
@@ -270,7 +270,7 @@ func main() {
 	}
 
 	if *showVer {
-		fmt.Printf("fileserver %s\n  commit:    %s\n  built:     %s\n  repo:      https://github.com/%s\n",
+		fmt.Printf("FileHub %s\n  commit:    %s\n  built:     %s\n  repo:      https://github.com/%s\n",
 			curVersion(), commit, buildTime, updateRepo)
 		return
 	}
@@ -313,7 +313,7 @@ func main() {
 
 	addr := fmt.Sprintf("%s:%d", flagHost, flagPort)
 	fmt.Println("============================================")
-	fmt.Printf("  文件服务 %s 已启动\n", curVersion())
+	fmt.Printf("  FileHub %s 已启动\n", curVersion())
 	fmt.Printf("  版本详情:   commit %s · 构建于 %s\n", commit, buildTime)
 	fmt.Printf("  监听地址:   %s\n", addr)
 	fmt.Printf("  文件目录:   %s\n", orDefault(cfg.RootDir, "(未设置，打开页面配置)"))

@@ -8,7 +8,7 @@
 #    sudo FS_USER=admin FS_PASS_FILE=/run/secrets/fs bash install-remote.sh
 #    sudo -E FS_USER=admin FS_PASS=123456 bash install-remote.sh # 注意见下
 #    sudo DIR=/mnt/disk/share PORT=9000 bash install-remote.sh   # 自定义目录与端口
-#    sudo VERSION=1.10.0 bash install-remote.sh                 # 指定版本
+#    sudo VERSION=1.10.1 bash install-remote.sh                 # 指定版本
 #    sudo bash install-remote.sh --dry-run                        # 只看会做什么，不改系统
 #    sudo bash install-remote.sh --uninstall                      # 卸载（删除配置与口令文件）
 #
@@ -19,7 +19,7 @@
 #
 #  可用环境变量：
 #    DIR           文件根目录      默认 /data/files
-#    DATA_DIR      配置/分享记录    默认 /var/lib/fileserver（务必持久化）
+#    DATA_DIR      配置/分享记录    新安装默认 /var/lib/filehub（务必持久化）
 #    PORT          监听端口        默认 16666
 #    FS_USER       管理端用户名     默认不启用认证（公网务必设置）
 #    FS_PASS       管理端密码（慎用，见上面警告）；留空则交互询问
@@ -27,17 +27,17 @@
 #    FS_PROXY      1=识别反代头     默认 0；Nginx/Caddy 与服务同机时才设 1
 #    FS_TRUSTED_CIDRS  可信代理网段（CIDR 逗号分隔），写入 TRUSTED_PROXIES
 #    VERSION       Release 版本     默认取最新版
-#    REPO          GitHub 仓库      默认 Zlion-Y/fileserver
+#    REPO          GitHub 仓库      默认 Zlion-Y/FileHub
 # =============================================================
 set -euo pipefail
 
-REPO="${REPO:-Zlion-Y/fileserver}"
+REPO="${REPO:-Zlion-Y/FileHub}"
 # 先记录用户是否显式指定（否则后面无法区分"显式传了 16666"和"用了默认值"）
 PORT_GIVEN="${PORT:-}"
 DIR_GIVEN="${DIR:-}"
 PORT="${PORT:-16666}"
 DIR="${DIR:-/data/files}"
-DATA_DIR="${DATA_DIR:-/var/lib/fileserver}"
+DATA_DIR_GIVEN="${DATA_DIR:-}"
 FS_USER="${FS_USER:-${AUTH_USER:-}}"
 FS_PASS="${FS_PASS:-${AUTH_PASS:-}}"
 # 直连暴露端口是常态，而反代头的采信面一旦打开就等于把「来源 IP」交给客户端，
@@ -59,9 +59,16 @@ done
 [ "$(id -u)" = "0" ] || { echo "请用 root 执行：sudo bash $0"; exit 1; }
 [ "$(uname -s)" = "Linux" ] || { echo "仅支持 Linux 服务器（本机是 $(uname -s)）"; exit 1; }
 
-BIN=/usr/local/bin/fileserver
-SERVICE=/etc/systemd/system/fileserver.service
-ENVFILE="${ENVFILE:-/etc/fileserver.env}"
+# 新装使用 FileHub 名称。保留已有服务路径，避免覆盖原配置或并行启动两个服务。
+SERVICE_NAME=filehub
+if [ ! -f /etc/systemd/system/filehub.service ] && [ ! -f /etc/filehub.env ] &&
+   { [ -f /etc/systemd/system/fileserver.service ] || [ -f /etc/fileserver.env ]; }; then
+  SERVICE_NAME=fileserver
+fi
+BIN="/usr/local/bin/$SERVICE_NAME"
+SERVICE="/etc/systemd/system/$SERVICE_NAME.service"
+ENVFILE="${ENVFILE:-/etc/$SERVICE_NAME.env}"
+DATA_DIR="${DATA_DIR_GIVEN:-/var/lib/$SERVICE_NAME}"
 
 # 去掉值两侧可能存在的引号：老版本把 AUTH_USER="admin" 连引号一起写进了
 # env 文件，而读取用的 cut -d= -f2- 会把引号原样带回来，于是第二次运行
@@ -82,8 +89,10 @@ if [ -f "$ENVFILE" ]; then
   [ -z "$FS_PASS" ] && FS_PASS="$(read_env_val AUTH_PASS)"
   prev_dir="$(read_env_val ROOT_DIR)"
   prev_port="$(read_env_val PORT)"
+  prev_data_dir="$(read_env_val DATA_DIR)"
   [ -z "$DIR_GIVEN" ] && [ -n "$prev_dir" ] && DIR="$prev_dir"
   [ -z "$PORT_GIVEN" ] && [ -n "$prev_port" ] && PORT="$prev_port"
+  [ -z "$DATA_DIR_GIVEN" ] && [ -n "$prev_data_dir" ] && DATA_DIR="$prev_data_dir"
 fi
 
 # 口令绝不出现在 argv：没给 FS_PASS 时先试 FS_PASS_FILE，再交互询问（不回显）
@@ -98,8 +107,8 @@ fi
 # ---------- 卸载 ----------
 if [ "$UNINSTALL" = 1 ]; then
   echo "== 卸载 =="
-  systemctl stop fileserver 2>/dev/null || true
-  systemctl disable fileserver 2>/dev/null || true
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  systemctl disable "$SERVICE_NAME" 2>/dev/null || true
   rm -f "$SERVICE" "$BIN"
   # env 文件是 0600，但里面写着管理口令：卸载就该一并清掉，
   # 留在 /etc 下等着被同机别的账号翻出来不算「保留数据」
@@ -134,13 +143,20 @@ if [ -z "$VERSION" ]; then
              "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
              | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name":[[:space:]]*"([^"]+)".*/\1/' || true)"
 fi
-[ -n "$VERSION" ] || { echo "取不到最新版本号（服务器无法访问 GitHub？）。可先手动指定：sudo VERSION=1.10.0 bash $0"; exit 1; }
+[ -n "$VERSION" ] || { echo "取不到最新版本号（服务器无法访问 GitHub？）。可先手动指定：sudo VERSION=1.10.1 bash $0"; exit 1; }
 
-ASSET="fileserver_${TARGET}"
+ASSET="filehub_${TARGET}"
+# 1.10.0 及以前的发布包仍使用原名。
+VERSION_NUMBER="${VERSION#[vV]}"
+if [[ "$VERSION_NUMBER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] &&
+   (( 10#${BASH_REMATCH[1]} < 1 || (10#${BASH_REMATCH[1]} == 1 &&
+      (10#${BASH_REMATCH[2]} < 10 || (10#${BASH_REMATCH[2]} == 10 && 10#${BASH_REMATCH[3]} == 0))) )); then
+  ASSET="fileserver_${TARGET}"
+fi
 URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
 
 echo "============================================"
-echo "  文件服务 一键部署"
+echo "  FileHub 一键部署"
 echo "  仓库:     $REPO"
 DISPLAY_VERSION="$VERSION"
 case "$VERSION" in [vV][0-9]*) DISPLAY_VERSION="${VERSION:1}" ;; esac
@@ -179,7 +195,7 @@ if [ "$DRY" = 1 ]; then
   echo "  1. 下载 $ASSET -> $BIN 并 chmod +x"
   echo "  2. 创建目录 $DIR 与 $DATA_DIR"
   echo "  3. 写入 $ENVFILE（配置）"
-  echo "  4. 写入 $SERVICE 并 systemctl enable --now fileserver"
+  echo "  4. 写入 $SERVICE 并 systemctl enable --now $SERVICE_NAME"
   [ -n "$FIREWALL_MSG" ] && echo "  $FIREWALL_MSG"
   echo "实际未做任何改动。去掉 --dry-run 即执行。"
   exit 0
@@ -218,15 +234,18 @@ else
   echo "提示：该版本没有 SHA256SUMS，跳过完整性校验。"
 fi
 
-# 端口被占就直接失败，别让 enable --now 起一个 bind 失败的服务再靠 Restart=always 反复重启
+# 已运行的旧服务先停下，再确认目标端口没有被其他进程占用。
+WAS_ACTIVE=0
+if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  systemctl stop "$SERVICE_NAME"
+  WAS_ACTIVE=1
+fi
 if command -v ss >/dev/null 2>&1 && ss -ltn "( sport = :${PORT} )" 2>/dev/null | grep -q LISTEN; then
+  if [ "$WAS_ACTIVE" = 1 ]; then systemctl start "$SERVICE_NAME"; fi
   echo "端口 $PORT 已被其他进程占用。请用 PORT=别的端口 重跑，或先停掉占用者。"
   exit 1
 fi
 
-# 换二进制前先停服务并留一份可回滚的备份：旧实现直接 install 覆盖，
-# 新产物起不来时 set -e 会在后面某步退出，留下「服务已停 + 旧程序已没了」的状态
-systemctl stop fileserver 2>/dev/null || true
 BIN_BAK=""
 if [ -x "$BIN" ]; then
   BIN_BAK="$BIN.$(date +%Y%m%d-%H%M%S).bak"
@@ -238,7 +257,10 @@ rm -f "$TMP"
 # ---------- 服务账号与目录 ----------
 # 这是一个直接吃上传流量的服务，用 root 跑等于把「被利用后的爆炸半径」
 # 扩大到整台机器；建专用系统账号并只放开它需要的两个目录
-FS_USER_NAME="${FS_SERVICE_USER:-fileserver}"
+if [ -f "$SERVICE" ] && [ -z "${FS_SERVICE_USER:-}" ]; then
+  FS_SERVICE_USER="$(sed -n 's/^User=//p' "$SERVICE" | head -1)"
+fi
+FS_USER_NAME="${FS_SERVICE_USER:-$SERVICE_NAME}"
 if ! id -u "$FS_USER_NAME" >/dev/null 2>&1; then
   useradd --system --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$FS_USER_NAME" 2>/dev/null \
     || echo "提示：创建系统用户 $FS_USER_NAME 失败，服务将以 root 运行"
@@ -257,12 +279,10 @@ fi
 prev_max_upload="$(read_env_val MAX_UPLOAD_MB)"
 prev_log="$(read_env_val LOG)"
 prev_proxy="$(read_env_val TRUST_PROXY)"
-prev_data_dir="$(read_env_val DATA_DIR)"
 prev_trusted="$(read_env_val TRUSTED_PROXIES)"
 [ -n "$prev_max_upload" ] || prev_max_upload=0
 [ -n "$prev_log" ] || prev_log=1
 [ -n "$prev_proxy" ] || prev_proxy="$FS_PROXY"
-[ -n "$prev_data_dir" ] || prev_data_dir="$DATA_DIR"
 [ -n "$prev_trusted" ] || prev_trusted="$FS_TRUSTED_CIDRS"
 
 # 值统一用双引号包住（systemd 与 shell 的 source 都能正确解出带空格的路径），
@@ -278,7 +298,7 @@ PORT=$PORT
 HOST=0.0.0.0
 # ROOT_DIR 仅在首次初始化（config.json 不存在）时生效，之后以网页配置为准
 ROOT_DIR="$DIR"
-DATA_DIR="$prev_data_dir"
+DATA_DIR="$DATA_DIR"
 # 是否采信 X-Forwarded-* / X-Real-IP。0 = 不采信（直连暴露端口时必须保持 0）
 TRUST_PROXY=$prev_proxy
 # 打开上面这项后，除环回外还有哪些网段算自己的代理（CIDR 逗号分隔）。
@@ -292,12 +312,12 @@ EOF
 chmod 0600 "$ENVFILE"
 
 # ---------- systemd ----------
-# 这个 unit 与 deploy/fileserver.service 保持一致的口径：专用账号 + 基本沙箱。
+# 这个 unit 与 deploy/filehub.service 保持一致的口径：专用账号 + 基本沙箱。
 # 不用 ProtectSystem=strict/full —— 那会把 /usr 挂成只读，页面里的「一键更新」
-# 替换自身二进制（/usr/local/bin/fileserver）必然失败
+# 替换自身二进制（默认 /usr/local/bin/filehub）必然失败
 cat > "$SERVICE" <<EOF
 [Unit]
-Description=Self-hosted File Server
+Description=FileHub - Self-hosted file server
 After=network.target
 
 [Service]
@@ -321,24 +341,24 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   systemctl daemon-reload
-  if systemctl enable --now fileserver; then
+  if systemctl enable --now "$SERVICE_NAME"; then
     sleep 1
-    systemctl --no-pager status fileserver | head -12 || true
+    systemctl --no-pager status "$SERVICE_NAME" | head -12 || true
   elif [ -n "$BIN_BAK" ]; then
     # 新二进制起不来就回滚，不能把机器留在「服务已停、程序是坏的」状态
     echo "启动失败，回滚到旧版本 $BIN_BAK"
     install -m 0755 "$BIN_BAK" "$BIN"
-    systemctl reset-failed fileserver 2>/dev/null || true
-    systemctl restart fileserver 2>/dev/null || true
+    systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
+    systemctl restart "$SERVICE_NAME" 2>/dev/null || true
     exit 1
   else
-    echo "启动失败，且没有可回滚的旧版本备份。请 systemctl status fileserver 查原因。"
+    echo "启动失败，且没有可回滚的旧版本备份。请 systemctl status $SERVICE_NAME 查原因。"
     exit 1
   fi
 else
   echo "未检测到 systemd（容器/精简系统），已跳过服务注册。"
   # 非 systemd 分支也必须加载配置文件，否则认证/端口/目录全走默认值
-  LOGF=/var/log/fileserver.log
+  LOGF="/var/log/$SERVICE_NAME.log"
   touch "$LOGF" && chmod 0600 "$LOGF" || LOGF="$BIN.log" # /var/log 不可写时退回当前路径，别把日志丢进世界可读的 /tmp
   echo "手动启动：set -a; source $ENVFILE; set +a; setsid $BIN >$LOGF 2>&1 &"
   set -a
@@ -357,12 +377,12 @@ echo "============================================"
 echo "  部署完成"
 echo "  本机访问:  http://127.0.0.1:$PORT"
 echo "  局域网:    http://$IP:$PORT"
-echo "  配置:      $ENVFILE（改完 systemctl restart fileserver）"
-echo "  日志:      journalctl -u fileserver -f"
+echo "  配置:      $ENVFILE（改完 systemctl restart $SERVICE_NAME）"
+echo "  日志:      journalctl -u $SERVICE_NAME -f"
 echo "============================================"
 if [ -z "$FS_USER" ]; then
   echo "  警告：未设置访问密码，任何人都能管理文件！"
-  echo "  设置方法：修改 $ENVFILE 里的 AUTH_USER/AUTH_PASS 后执行 systemctl restart fileserver"
+  echo "  设置方法：修改 $ENVFILE 里的 AUTH_USER/AUTH_PASS 后执行 systemctl restart $SERVICE_NAME"
 fi
 if [ -n "$FIREWALL_MSG" ]; then
   echo "$FIREWALL_MSG"

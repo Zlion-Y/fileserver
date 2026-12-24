@@ -1,9 +1,9 @@
 services:
-  fileserver:
+  filehub:
     build: .
     # 仓库当前不发布容器镜像；要现成的就自行 build：
-    #   docker build -t fileserver:local .  然后把上面一行换掉
-    container_name: fileserver
+    #   docker build -t filehub:local .  然后把上面一行换掉
+    container_name: filehub
     restart: unless-stopped
     ports:
       # 默认只监听本机，由 Nginx/Caddy 反代后对外。

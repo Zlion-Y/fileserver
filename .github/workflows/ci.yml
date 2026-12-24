@@ -36,14 +36,14 @@ jobs:
         run: go test -race -count=1 ./...
 
       - name: 编译当前平台
-        run: go build -trimpath -ldflags "-s -w -X main.version=ci" -o /tmp/fileserver .
+        run: go build -trimpath -ldflags "-s -w -X main.version=ci" -o /tmp/filehub .
 
       - name: 冒烟测试（启动 → 列表 → 上传 → 分享 → 限次下载）
         run: |
           set -e
           rm -rf /tmp/fssmoke && mkdir -p /tmp/fssmoke/files /tmp/fssmoke/data
-          printf 'hello fileserver' > /tmp/fssmoke/files/a.txt
-          /tmp/fileserver --port 18080 --host 127.0.0.1 \
+          printf 'hello filehub' > /tmp/fssmoke/files/a.txt
+          /tmp/filehub --port 18080 --host 127.0.0.1 \
             --dir /tmp/fssmoke/files --data-dir /tmp/fssmoke/data --log=false &
           SRV=$!
           trap 'kill $SRV 2>/dev/null || true' EXIT
@@ -89,17 +89,17 @@ jobs:
 
       # Dockerfile 单独验证：COPY 清单或 Dockerfile 改坏时本地 go build 发现不了
       - name: Docker 构建冒烟
-        run: docker build -t fileserver-ci --build-arg VERSION=ci .
+        run: docker build -t filehub-ci --build-arg VERSION=ci .
 
       - name: Docker 运行冒烟
         run: |
           set -e
-          docker run -d --name fileserver-ci -p 18081:8080 fileserver-ci
-          trap 'docker rm -f fileserver-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name filehub-ci -p 18081:8080 filehub-ci
+          trap 'docker rm -f filehub-ci >/dev/null 2>&1 || true' EXIT
           ok=""
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1; then ok=1; break; fi
             sleep 0.3
           done
-          if [ -z "$ok" ]; then echo "容器 healthz 检查失败"; docker logs fileserver-ci; exit 1; fi
+          if [ -z "$ok" ]; then echo "容器 healthz 检查失败"; docker logs filehub-ci; exit 1; fi
           echo "容器 healthz OK"

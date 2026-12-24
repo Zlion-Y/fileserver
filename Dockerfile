@@ -8,15 +8,16 @@ COPY go.mod *.go ./
 COPY public ./public
 RUN CGO_ENABLED=0 go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION} -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    -o /out/fileserver .
+    -o /out/filehub .
 
 # ---------- 运行阶段 ----------
 FROM alpine:3.21
 
-LABEL org.opencontainers.image.title="fileserver" \
+LABEL org.opencontainers.image.title="FileHub" \
+      org.opencontainers.image.source="https://github.com/Zlion-Y/FileHub" \
       org.opencontainers.image.description="自建文件服务：上传/删除/带 token 的限时限次分享链接"
 
-COPY --from=build /out/fileserver /usr/local/bin/fileserver
+COPY --from=build /out/filehub /usr/local/bin/filehub
 
 # 以非 root 运行：这是一个直接吃上传流量的服务，root 容器里一旦被利用，
 # 挂进来的目录之外还会再多一层可写的东西（/etc、/usr/local/bin）
@@ -42,4 +43,4 @@ USER 1000:1000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD wget -qO- "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1 || exit 1
 
-CMD ["fileserver"]
+CMD ["filehub"]

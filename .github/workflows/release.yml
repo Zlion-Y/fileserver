@@ -72,9 +72,9 @@ jobs:
           format_changelog() {
             git log --pretty=format:'%x00%s%n%b' "$1" | python3 /tmp/fmt_changelog.py
           }
-          out=fileserver_${{ matrix.name }}
+          out=filehub_${{ matrix.name }}
           if [ "${{ matrix.goos }}" = "windows" ]; then out="${out}.exe"; fi
-          # 必须注入 goarmBuild：运行期 assetName() 靠它拼出 fileserver_linux_armv5/v7，
+          # 必须注入 goarmBuild：运行期 assetName() 靠它拼出 filehub_linux_armv5/v7，
           # 缺失时 armv7 设备自更新会下载 armv5 产物（魔数校验能过，架构却是错的）
           LDFLAGS="-s -w -X main.version=${GITHUB_REF_NAME} -X main.commit=$(git rev-parse --short HEAD) -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [ -n "${GOARM:-}" ]; then LDFLAGS="${LDFLAGS} -X main.goarmBuild=${GOARM}"; fi
@@ -105,7 +105,7 @@ jobs:
           mv "$out" dist/
       - uses: actions/upload-artifact@v4
         with:
-          name: fileserver_${{ matrix.name }}
+          name: filehub_${{ matrix.name }}
           path: dist/*
 
   release:
@@ -176,9 +176,9 @@ jobs:
         run: |
           cd dist
           missing=0
-          for a in fileserver_linux_amd64 fileserver_linux_arm64 fileserver_linux_armv7 \
-                   fileserver_linux_armv5 fileserver_linux_386 fileserver_linux_mipsle \
-                   fileserver_windows_amd64.exe fileserver_darwin_amd64 fileserver_darwin_arm64; do
+          for a in filehub_linux_amd64 filehub_linux_arm64 filehub_linux_armv7 \
+                   filehub_linux_armv5 filehub_linux_386 filehub_linux_mipsle \
+                   filehub_windows_amd64.exe filehub_darwin_amd64 filehub_darwin_arm64; do
             if [ ! -s "$a" ]; then echo "缺少产物：$a"; missing=1; fi
           done
           if [ "$missing" != 0 ]; then echo "产物不齐全，拒绝发布半套 Release"; exit 1; fi
@@ -187,13 +187,18 @@ jobs:
       - name: 生成 SHA256SUMS
         run: |
           cd dist
-          sha256sum fileserver_* > SHA256SUMS
+          # 发布同一二进制的旧文件名，让已安装版本仍能直接自更新。
+          for asset in filehub_*; do
+            cp "$asset" "fileserver_${asset#filehub_}"
+          done
+          sha256sum filehub_* fileserver_* > SHA256SUMS
           cat SHA256SUMS
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
           files: |
+            dist/filehub_*
             dist/fileserver_*
             dist/SHA256SUMS
           body_path: body.md

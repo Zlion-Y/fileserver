@@ -1,7 +1,9 @@
-# fileserver —— 单文件自建文件服务（Go）
+# FileHub · 单文件自托管文件服务
 
 一个**单个可执行文件**的文件服务：**目录设置 / 上传 / 删除 / 带 token 的限时限次分享链接**。
 Go 实现（零第三方库），前端经 `//go:embed` 编译进二进制，拷贝到服务器即可运行，**无任何运行时依赖**。
+
+[项目介绍](https://storage.zlion.top/) · [下载最新版](https://github.com/Zlion-Y/FileHub/releases/latest)
 
 ## 功能
 
@@ -51,9 +53,8 @@ Go 实现（零第三方库），前端经 `//go:embed` 编译进二进制，拷
 ## 快速开始
 
 ```bash
-./fileserver                          # 默认 0.0.0.0:8080
-./fileserver --port 16666 --dir /data/files --user admin --pass 你的密码
-./fileserver --version                # 版本详情（版本号 / commit / 构建时间）
+./filehub --host 127.0.0.1         # 本机试跑，访问 http://127.0.0.1:8080
+./filehub --version               # 版本号、提交和构建时间
 ```
 
 参数：`--port --host --dir --data-dir --user --pass --trust-proxy --max-upload-mb --log`
@@ -66,11 +67,10 @@ Go 实现（零第三方库），前端经 `//go:embed` 编译进二进制，拷
 仓库内置 workflow：每次 push 跑 `go vet` + 编译 + 冒烟测试；打 tag 自动交叉编译 9 个平台并发布 Release。
 
 ```bash
-git tag 1.10.0 && git push origin 1.10.0
+git tag 1.10.1 && git push origin 1.10.1
 ```
 
-产物：`linux_amd64 / linux_arm64 / linux_armv7 / linux_armv5 / linux_386 /
-linux_mipsle / windows_amd64.exe / darwin_amd64 / darwin_arm64`，另附 `SHA256SUMS`。
+9 个平台的下载文件以 `filehub_` 开头，例如 `filehub_linux_arm64` 和 `filehub_windows_amd64.exe`，另附 `SHA256SUMS`。
 
 > 9 个平台缺任何一个都不会发布半成品 Release（workflow 里有产物齐全性门禁）。
 
@@ -79,8 +79,7 @@ linux_mipsle / windows_amd64.exe / darwin_amd64 / darwin_arm64`，另附 `SHA256
 ```bash
 bash build.sh                              # 编译全部平台 -> dist-go/（含 SHA256SUMS）
 bash build.sh linux/amd64 linux/arm/5      # 只编译指定平台
-VERSION=1.10.0 bash build.sh               # 不写则自动取最近的 git tag
-```
+VERSION=1.10.1 bash build.sh               # 不写则自动取最近的 git tag
 ```
 
 ## 部署到 Linux 服务器（一键脚本，推荐）
@@ -88,7 +87,7 @@ VERSION=1.10.0 bash build.sh               # 不写则自动取最近的 git tag
 脚本自动识别 CPU 架构（amd64 / arm64 / armv7 / armv5 / mipsle / 386）、从 Release 下载二进制并校验 SHA256、放行防火墙、创建专用非 root 服务账号、注册 systemd 开机自启。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Zlion-Y/fileserver/main/install-remote.sh -o install-remote.sh
+curl -fsSL https://raw.githubusercontent.com/Zlion-Y/FileHub/main/install-remote.sh -o install-remote.sh
 sudo bash install-remote.sh --dry-run      # 先看会做什么，不改系统
 sudo FS_USER=admin bash install-remote.sh  # 正式安装：口令会交互询问（不回显）
 ```
@@ -102,24 +101,26 @@ sudo FS_USER=admin bash install-remote.sh  # 正式安装：口令会交互询�
 | --- | --- |
 | 换文件目录 / 端口 | `sudo DIR=/mnt/disk/share PORT=9000 bash install-remote.sh` |
 | Nginx/Caddy 与服务同机 | `sudo FS_PROXY=1 bash install-remote.sh`（反代不在本机时还要给 `FS_TRUSTED_CIDRS`） |
-| 指定版本 | `sudo VERSION=1.10.0 bash install-remote.sh` |
+| 指定版本 | `sudo VERSION=1.10.1 bash install-remote.sh` |
 | 升级到最新版 | 重跑安装即可（自动继承已有配置与口令；旧二进制会留 `.bak` 备份，起不来自动回滚） |
-| 卸载 | `sudo bash install-remote.sh --uninstall`（保留文件与分享记录，但会删掉写着口令的 `/etc/fileserver.env`） |
+| 卸载 | `sudo bash install-remote.sh --uninstall`（保留文件与分享记录，但会删掉写着口令的 `/etc/filehub.env`） |
 
-装好后：配置在 `/etc/fileserver.env`（改完 `systemctl restart fileserver`），日志 `journalctl -u fileserver -f`。
+装好后：配置在 `/etc/filehub.env`（改完 `systemctl restart filehub`），日志 `journalctl -u filehub -f`。
 
 ### 手动部署
 
 ```bash
-sudo curl -fsSL -o /usr/local/bin/fileserver \
-  https://github.com/Zlion-Y/fileserver/releases/latest/download/fileserver_linux_amd64
-sudo chmod +x /usr/local/bin/fileserver
-sudo AUTH_USER=admin AUTH_PASS=你的密码 /usr/local/bin/fileserver \
-     --port 16666 --dir /data/files --data-dir /var/lib/fileserver
+sudo curl -fsSL -o /usr/local/bin/filehub \
+  https://github.com/Zlion-Y/FileHub/releases/latest/download/filehub_linux_amd64
+sudo chmod +x /usr/local/bin/filehub
+sudo AUTH_USER=admin AUTH_PASS=你的密码 /usr/local/bin/filehub \
+     --port 16666 --dir /data/files --data-dir /var/lib/filehub
 ```
 
 `--data-dir` 必须落在持久目录，分享记录存在里面的 `shares.json`。
 口令走 `AUTH_PASS` 环境变量而不是 `--pass`，理由同上面那条警告。
+
+已有旧版 systemd 安装时，重跑脚本会沿用原服务、配置和数据路径。新安装使用 `filehub.service`、`/etc/filehub.env` 和 `/var/lib/filehub`。
 
 ## Docker
 
@@ -133,15 +134,16 @@ docker compose up -d      # 多阶段构建，数据落在 ./files 与 ./data
 留了一把开管理端的钥匙（1.6.0 起这一个口令就是整个后台与「一键更新」的凭据）。
 容器内以 uid 1000 运行；若宿主机上的 `./files`、`./data` 不属这个 uid 导致写不进去，
 在 compose 里加一行 `user: "1000:1000"`（或你自己的 uid）覆盖。
-本仓库不发布容器镜像，请自行 `docker build -t fileserver:local .`。
+本仓库不发布容器镜像，可用 `docker build -t filehub:local .` 构建。
+从旧版 Compose 升级时，先停止原容器（`docker stop fileserver`），再在原目录启动新版，继续使用同一份 `./files` 和 `./data`。
 
 ## 手动 systemd + Nginx
 
 ```bash
-sudo cp fileserver_linux_amd64 /usr/local/bin/fileserver && sudo chmod +x /usr/local/bin/fileserver
-sudo cp deploy/fileserver.service /etc/systemd/system/        # 记得改 Environment 里的路径与密码
-sudo cp deploy/nginx.conf /etc/nginx/conf.d/fileserver.conf   # 记得改域名与证书路径
-sudo systemctl daemon-reload && sudo systemctl enable --now fileserver
+sudo cp filehub_linux_amd64 /usr/local/bin/filehub && sudo chmod +x /usr/local/bin/filehub
+sudo cp deploy/filehub.service /etc/systemd/system/        # 记得改 Environment 里的路径与密码
+sudo cp deploy/nginx.conf /etc/nginx/conf.d/filehub.conf   # 记得改域名与证书路径
+sudo systemctl daemon-reload && sudo systemctl enable --now filehub
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
@@ -222,7 +224,7 @@ Salt Player / foobar2000 / 常规移动端文件管理器均可正常使用。�
 - 删除进入回收站（`<根目录>/.trash/`），保留期内可在「回收站」页恢复；彻底删除后不可恢复。
 - 大目录：列表按页拉取（每页 500 项）+ 前端虚拟滚动，仅渲染可见行；排序/类型/大小筛选由服务端在分页前完成。
 - 超过 `MAX_UPLOAD_MB` 的文件会立即中断并删除半成品，返回 413。
-- Docker 构建可传 `--build-arg VERSION=1.10.0` 注入版本号；未注入时版本为 `dev`（非发布版本），网页会禁用一键更新（容器内应重新构建镜像，而非替换二进制）。
+- Docker 构建可传 `--build-arg VERSION=1.10.1` 注入版本号；未注入时版本为 `dev`（非发布版本），网页会禁用一键更新（容器内应重新构建镜像，而非替换二进制）。
 - 反向代理：开启 `TRUST_PROXY=1` 后，**只有直连来源是环回（同机反代）或 `TRUSTED_PROXIES` 里显式列出的网段**才采信 `X-Real-IP` / `X-Forwarded-For`。内网地址段本身不代表可信 —— 端口被直接发布时来源 IP 常常就是 docker 网桥，旧判据会让客户端自己声明 IP，从而绕过按 IP 记账的登录封禁。
 - **1.8.0 起 `TRUST_PROXY` 默认关闭**，且不再默认信任内网来源；反代不在同一台机器时，升级后必须补 `TRUSTED_PROXIES=<代理网段 CIDR>`，否则登录封禁会记在代理 IP 上、访问日志与 IP 归属地也全是代理地址。
 - **文件夹分享的行为变更（1.9.0）**：打开目录链接不再是「立即下整个 zip」，而是目录列表 + 按需取单个文件。计次语义：默认每取用一个文件计一次（`maxDownloads` 依然有效），列表浏览本身不计；勾选「作为静态网页发布」后浏览与子资源一律不计次，只有显式 `?dl=1` 计次。整包 zip 仍在，地址是 `<目录链接>?dl=1`。
